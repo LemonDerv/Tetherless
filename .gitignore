@@ -1,0 +1,24 @@
+# Build outputs
+build/
+out/
+.vs/
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.obj
+*.log
+
+# IDE / local files
+.vscode/
+.idea/
+*.user
+*.suo
+CMakeUserPresets.json
+
+# Keep any local reverse-engineering artifacts out of git
+re/
+*.gpr
+*.rep/

@@ -1,0 +1,5 @@
+#pragma once
+
+namespace open_coop::test_config {
+constexpr const char* workspace_root = R"(@OPEN_COOP_WORKSPACE_ROOT@)";
+}  // namespace open_coop::test_config

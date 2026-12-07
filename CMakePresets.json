@@ -1,0 +1,46 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "win-x64-debug",
+      "displayName": "Windows x64 Debug (Ninja + MSVC)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "OPEN_COOP_BUILD_DLL": "ON",
+        "OPEN_COOP_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "win-x64-release",
+      "displayName": "Windows x64 Release (Ninja + MSVC)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "OPEN_COOP_BUILD_DLL": "ON",
+        "OPEN_COOP_BUILD_TESTS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "debug",
+      "configurePreset": "win-x64-debug"
+    },
+    {
+      "name": "release",
+      "configurePreset": "win-x64-release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "debug",
+      "configurePreset": "win-x64-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}
