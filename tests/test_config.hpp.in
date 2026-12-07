@@ -1,5 +1,5 @@
 #pragma once
 
-namespace open_coop::test_config {
-constexpr const char* workspace_root = R"(@OPEN_COOP_WORKSPACE_ROOT@)";
-}  // namespace open_coop::test_config
+namespace tetherless::test_config {
+constexpr const char* workspace_root = R"(@TETHERLESS_WORKSPACE_ROOT@)";
+}  // namespace tetherless::test_config

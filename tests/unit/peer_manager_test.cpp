@@ -6,7 +6,7 @@
 
 #include "net/peer_manager.hpp"
 
-namespace open_coop::net {
+namespace tetherless::net {
 namespace {
 
 TEST(PeerManagerTest, SnapshotRemainsSafeUnderConcurrentMutations) {
@@ -74,4 +74,4 @@ TEST(PeerManagerTest, EnforcesBoundedPerFrameDrainAndQueueCap) {
 }
 
 }  // namespace
-}  // namespace open_coop::net
+}  // namespace tetherless::net

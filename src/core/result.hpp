@@ -4,7 +4,7 @@
 #include <utility>
 #include <variant>
 
-namespace open_coop::core {
+namespace tetherless::core {
 
 // Lightweight C++20 Result<T, E> (avoids abort-on-error pattern from ersc.dll)
 template <typename T, typename E = std::string>
@@ -32,4 +32,4 @@ private:
     std::variant<T, E> storage_;
 };
 
-}  // namespace open_coop::core
+}  // namespace tetherless::core

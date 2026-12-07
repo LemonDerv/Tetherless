@@ -6,7 +6,7 @@
 #include <fstream>
 #include <sstream>
 
-namespace open_coop::core {
+namespace tetherless::core {
 
 namespace {
 
@@ -218,4 +218,4 @@ Result<ModConfig> load_config_file(const std::filesystem::path& path) {
     return parse_config_ini(ss.str());
 }
 
-}  // namespace open_coop::core
+}  // namespace tetherless::core

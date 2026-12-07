@@ -8,9 +8,9 @@
 
 #include "core/result.hpp"
 
-namespace open_coop::net {
+namespace tetherless::net {
 
-constexpr uint16_t protocol_magic = 0x4F43;  // "OC"
+constexpr uint16_t protocol_magic = 0x544C;  // "TL"
 constexpr uint8_t protocol_version = 1;
 constexpr std::size_t wire_header_size = 16;
 constexpr std::size_t max_single_packet_payload = 64 * 1024;
@@ -116,4 +116,4 @@ private:
     std::vector<std::vector<uint8_t>> chunks_{};
 };
 
-}  // namespace open_coop::net
+}  // namespace tetherless::net

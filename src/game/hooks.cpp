@@ -1,44 +1,102 @@
 #include "game/hooks.hpp"
 
-namespace open_coop::game {
+namespace tetherless::game {
 
-core::Result<SafetyHookInline*> HookManager::install_inline(
+core::Result<std::shared_ptr<SafetyHookInline>> HookManager::install_inline(
     std::string_view name,
     void* target,
     void* detour) {
     if (target == nullptr || detour == nullptr) {
-        return core::Result<SafetyHookInline*>::err("Hook target or detour is null for: " + std::string(name));
+        return core::Result<std::shared_ptr<SafetyHookInline>>::err(
+            "Hook target or detour is null for: " + std::string(name));
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
     const std::string key(name);
-    if (inline_hooks_.contains(key)) {
-        return core::Result<SafetyHookInline*>::err("Duplicate hook name: " + key);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (inline_hooks_.contains(key)) {
+            return core::Result<std::shared_ptr<SafetyHookInline>>::err("Duplicate inline hook name: " + key);
+        }
     }
 
-    auto hook = safetyhook::create_inline(target, detour);
-    if (!hook) {
-        return core::Result<SafetyHookInline*>::err("SafetyHook failed to install: " + key);
+    // Create hook outside mutex_ to avoid AB-BA lock inversion with SafetyHook's internal mutex/trap_threads().
+    auto created = safetyhook::create_inline(target, detour);
+    if (!created) {
+        return core::Result<std::shared_ptr<SafetyHookInline>>::err("SafetyHookInline failed to install: " + key);
     }
+    auto handle = std::make_shared<SafetyHookInline>(std::move(created));
 
-    const auto it = inline_hooks_.emplace(key, std::move(hook)).first;
-    return core::Result<SafetyHookInline*>::ok(&it->second);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto [it, inserted] = inline_hooks_.emplace(key, handle);
+        if (!inserted) {
+            return core::Result<std::shared_ptr<SafetyHookInline>>::err("Duplicate inline hook name: " + key);
+        }
+        return core::Result<std::shared_ptr<SafetyHookInline>>::ok(it->second);
+    }
 }
 
-SafetyHookInline* HookManager::find_inline(std::string_view name) {
+core::Result<std::shared_ptr<SafetyHookMid>> HookManager::install_mid(
+    std::string_view name,
+    void* target,
+    safetyhook::MidHookFn detour) {
+    if (target == nullptr || detour == nullptr) {
+        return core::Result<std::shared_ptr<SafetyHookMid>>::err(
+            "Mid-hook target or detour is null for: " + std::string(name));
+    }
+
+    const std::string key(name);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (mid_hooks_.contains(key)) {
+            return core::Result<std::shared_ptr<SafetyHookMid>>::err("Duplicate mid-hook name: " + key);
+        }
+    }
+
+    auto created = safetyhook::create_mid(target, detour);
+    if (!created) {
+        return core::Result<std::shared_ptr<SafetyHookMid>>::err("SafetyHookMid failed to install: " + key);
+    }
+    auto handle = std::make_shared<SafetyHookMid>(std::move(created));
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto [it, inserted] = mid_hooks_.emplace(key, handle);
+        if (!inserted) {
+            return core::Result<std::shared_ptr<SafetyHookMid>>::err("Duplicate mid-hook name: " + key);
+        }
+        return core::Result<std::shared_ptr<SafetyHookMid>>::ok(it->second);
+    }
+}
+
+std::shared_ptr<SafetyHookInline> HookManager::find_inline(std::string_view name) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = inline_hooks_.find(std::string(name));
-    return (it != inline_hooks_.end()) ? &it->second : nullptr;
+    return (it != inline_hooks_.end()) ? it->second : nullptr;
+}
+
+std::shared_ptr<SafetyHookMid> HookManager::find_mid(std::string_view name) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = mid_hooks_.find(std::string(name));
+    return (it != mid_hooks_.end()) ? it->second : nullptr;
 }
 
 void HookManager::remove_all() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    inline_hooks_.clear();
+    std::unordered_map<std::string, std::shared_ptr<SafetyHookMid>> old_mid;
+    std::unordered_map<std::string, std::shared_ptr<SafetyHookInline>> old_inline;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        old_mid.swap(mid_hooks_);
+        old_inline.swap(inline_hooks_);
+    }
+    // Hooks unpatch and destroy here without holding HookManager::mutex_.
+    old_mid.clear();
+    old_inline.clear();
 }
 
 std::size_t HookManager::count() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return inline_hooks_.size();
+    return inline_hooks_.size() + mid_hooks_.size();
 }
 
-}  // namespace open_coop::game
+}  // namespace tetherless::game

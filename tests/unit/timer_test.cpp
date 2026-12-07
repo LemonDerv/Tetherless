@@ -4,7 +4,7 @@
 
 #include "core/timer.hpp"
 
-namespace open_coop::core {
+namespace tetherless::core {
 namespace {
 
 TEST(TimerTest, NeverDividesByZeroOrStallsOnZeroDt) {
@@ -28,4 +28,4 @@ TEST(TimerTest, NeverDividesByZeroOrStallsOnZeroDt) {
 }
 
 }  // namespace
-}  // namespace open_coop::core
+}  // namespace tetherless::core

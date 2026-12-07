@@ -6,7 +6,7 @@
 #include <mutex>
 #include <string_view>
 
-namespace open_coop::core {
+namespace tetherless::core {
 
 enum class LogLevel : uint8_t {
     debug = 0,
@@ -43,4 +43,4 @@ private:
     std::ofstream file_;
 };
 
-}  // namespace open_coop::core
+}  // namespace tetherless::core

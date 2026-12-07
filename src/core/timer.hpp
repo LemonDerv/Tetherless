@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <random>
 
-namespace open_coop::core {
+namespace tetherless::core {
 
 // Replaces ersc.dll's broken 1.0f / dt and signed rdtsc() % 30 + 10 timers (Bug #4).
 // Supports injected fake clocks for deterministic unit tests.
@@ -62,4 +62,4 @@ private:
     bool initialized_{false};
 };
 
-}  // namespace open_coop::core
+}  // namespace tetherless::core

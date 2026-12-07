@@ -5,7 +5,7 @@
 
 #include "features/event_flag_sync.hpp"
 
-namespace open_coop::features {
+namespace tetherless::features {
 namespace {
 
 TEST(EventFlagSyncTest, DeterministicFilterPreventsSoloAndLocalOnlyBroadcast) {
@@ -77,4 +77,4 @@ TEST(EventFlagSyncTest, IsolatesPerPeerSnapshotsAndRetransmitsOnlyMissingChunks)
 }
 
 }  // namespace
-}  // namespace open_coop::features
+}  // namespace tetherless::features

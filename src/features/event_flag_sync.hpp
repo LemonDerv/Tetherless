@@ -13,7 +13,7 @@
 #include "core/result.hpp"
 #include "net/protocol.hpp"
 
-namespace open_coop::features {
+namespace tetherless::features {
 
 enum class SyncMode : uint8_t {
     solo = 0,
@@ -99,4 +99,4 @@ private:
     std::unordered_set<uint32_t> group_flags_{};
 };
 
-}  // namespace open_coop::features
+}  // namespace tetherless::features

@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <utility>
 
-namespace open_coop::net {
+namespace tetherless::net {
 
 bool PeerManager::upsert_peer(PeerInfo info) {
     if (info.steam_id == 0) {
@@ -87,4 +87,4 @@ std::vector<DecodedPacket> PeerManager::drain_inbound(uint64_t steam_id, std::si
     return batch;
 }
 
-}  // namespace open_coop::net
+}  // namespace tetherless::net

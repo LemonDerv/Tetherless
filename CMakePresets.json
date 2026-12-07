@@ -8,8 +8,8 @@
       "binaryDir": "${sourceDir}/build/debug",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "OPEN_COOP_BUILD_DLL": "ON",
-        "OPEN_COOP_BUILD_TESTS": "ON"
+        "TETHERLESS_BUILD_DLL": "ON",
+        "TETHERLESS_BUILD_TESTS": "ON"
       }
     },
     {
@@ -19,8 +19,8 @@
       "binaryDir": "${sourceDir}/build/release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "OPEN_COOP_BUILD_DLL": "ON",
-        "OPEN_COOP_BUILD_TESTS": "ON"
+        "TETHERLESS_BUILD_DLL": "ON",
+        "TETHERLESS_BUILD_TESTS": "ON"
       }
     }
   ],

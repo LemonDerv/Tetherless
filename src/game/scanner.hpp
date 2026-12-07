@@ -9,7 +9,7 @@
 
 #include "core/result.hpp"
 
-namespace open_coop::game {
+namespace tetherless::game {
 
 enum class ResolveMode : uint8_t {
     direct = 0,         // match_addr + offset
@@ -45,4 +45,4 @@ struct SignatureSpec {
     uintptr_t base_address,
     const SignatureSpec& spec);
 
-}  // namespace open_coop::game
+}  // namespace tetherless::game

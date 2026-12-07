@@ -6,7 +6,7 @@
 
 #include "net/protocol.hpp"
 
-namespace open_coop::net {
+namespace tetherless::net {
 namespace {
 
 TEST(ProtocolTest, EncodesAndDecodesCleanZeroInitializedHeader) {
@@ -34,7 +34,7 @@ TEST(ProtocolTest, EncodesAndDecodesCleanZeroInitializedHeader) {
 }
 
 TEST(ProtocolTest, RejectsMalformedReservedChannelAndTruncatedPackets) {
-    const std::vector<uint8_t> tiny{0x43, 0x4F};
+    const std::vector<uint8_t> tiny{0x4C, 0x54};
     EXPECT_TRUE(decode_packet(tiny).is_err());
 
     const std::vector<uint8_t> payload{1, 2, 3, 4};
@@ -104,4 +104,4 @@ TEST(ProtocolTest, SplitsAndReassemblesLargeSnapshotOutOfOrder) {
 }
 
 }  // namespace
-}  // namespace open_coop::net
+}  // namespace tetherless::net

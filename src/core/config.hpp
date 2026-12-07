@@ -8,7 +8,7 @@
 
 #include "core/result.hpp"
 
-namespace open_coop::core {
+namespace tetherless::core {
 
 enum class OverheadDisplay : uint8_t {
     normal = 0,
@@ -53,4 +53,4 @@ constexpr uint8_t max_boot_volume = 10;
 [[nodiscard]] Result<ModConfig> parse_config_ini(std::string_view ini_text);
 [[nodiscard]] Result<ModConfig> load_config_file(const std::filesystem::path& path);
 
-}  // namespace open_coop::core
+}  // namespace tetherless::core

@@ -4,7 +4,7 @@
 
 #include "game/scanner.hpp"
 
-namespace open_coop::game {
+namespace tetherless::game {
 namespace {
 
 TEST(ScannerTest, ParsesAndFindsPatternWithWildcards) {
@@ -48,4 +48,4 @@ TEST(ScannerTest, RejectsMalformedPatternsAndOutOfBoundsReads) {
 }
 
 }  // namespace
-}  // namespace open_coop::game
+}  // namespace tetherless::game

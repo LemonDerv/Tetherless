@@ -14,6 +14,8 @@
 #include "features/event_flag_sync.hpp"
 #include "game/session_bridge.hpp"
 #include "net/peer_manager.hpp"
+#include "net/steam_api_bridge.hpp"
+#include "net/steam_transport.hpp"
 
 namespace {
 
@@ -21,16 +23,16 @@ struct ModRuntime {
     HMODULE self_module{nullptr};
     HANDLE worker_thread{nullptr};
     HANDLE stop_event{nullptr};
-    open_coop::core::Logger logger{open_coop::core::LogLevel::info};
-    open_coop::core::ModConfig config{};
-    open_coop::core::LocaleTable locale{};
-    open_coop::net::PeerManager peers{};
-    open_coop::features::EventFlagSyncEngine flag_sync{};
-    std::unique_ptr<open_coop::game::SessionBridge> bridge{};
+    tetherless::core::Logger logger{tetherless::core::LogLevel::info};
+    tetherless::core::ModConfig config{};
+    tetherless::core::LocaleTable locale{};
+    tetherless::net::PeerManager peers{};
+    tetherless::features::EventFlagSyncEngine flag_sync{};
+    std::unique_ptr<tetherless::net::LiveSteamApiBackend> steam_backend{};
+    std::unique_ptr<tetherless::net::SteamSessionTransport> transport{};
+    std::unique_ptr<tetherless::game::SessionBridge> bridge{};
 };
 
-// Trivially-initialized Win32 lock + raw owning pointer avoid non-trivial static
-// constructors/destructors running under the OS loader lock at process exit.
 SRWLOCK g_runtime_lock = SRWLOCK_INIT;
 ModRuntime* g_runtime = nullptr;
 
@@ -43,7 +45,6 @@ std::filesystem::path get_module_directory(HMODULE module) {
     return std::filesystem::path(buf.data()).parent_path();
 }
 
-// Runs outside the Windows OS loader lock: safe for file I/O, JSON parsing, and hooking.
 DWORD WINAPI mod_worker_proc(LPVOID param) {
     auto* rt = static_cast<ModRuntime*>(param);
     if (rt == nullptr) {
@@ -51,13 +52,17 @@ DWORD WINAPI mod_worker_proc(LPVOID param) {
     }
 
     const auto base_dir = get_module_directory(rt->self_module);
-    rt->logger.open_file(base_dir / "open_coop.log");
-    rt->logger.info("Core", "OpenCoop clean-room DLL starting");
+    rt->logger.open_file(base_dir / "tetherless.log");
+    rt->logger.info("Core", "Tetherless clean-room DLL starting");
 
-    auto cfg = open_coop::core::load_config_file(base_dir / "ersc_settings.ini");
+    const auto primary_cfg = base_dir / "tetherless_settings.ini";
+    const auto fallback_cfg = base_dir / "ersc_settings.ini";
+    const auto cfg_path = std::filesystem::exists(primary_cfg) ? primary_cfg : fallback_cfg;
+
+    auto cfg = tetherless::core::load_config_file(cfg_path);
     if (cfg) {
         rt->config = std::move(cfg).value();
-        rt->logger.info("Config", "Loaded ersc_settings.ini");
+        rt->logger.info("Config", "Loaded config: " + cfg_path.filename().string());
     } else {
         rt->logger.warning("Config", cfg.error() + " (using safe defaults)");
     }
@@ -65,7 +70,7 @@ DWORD WINAPI mod_worker_proc(LPVOID param) {
     const std::string lang = rt->config.mod_language_override.empty()
                                  ? "english"
                                  : rt->config.mod_language_override;
-    auto loc = open_coop::core::LocaleTable::load_file(base_dir / "locale" / (lang + ".json"));
+    auto loc = tetherless::core::LocaleTable::load_file(base_dir / "locale" / (lang + ".json"));
     if (loc) {
         rt->locale = std::move(loc).value();
         rt->logger.info("Locale", "Loaded locale table");
@@ -73,8 +78,11 @@ DWORD WINAPI mod_worker_proc(LPVOID param) {
         rt->logger.warning("Locale", loc.error());
     }
 
-    rt->bridge = std::make_unique<open_coop::game::SessionBridge>(
-        rt->logger, rt->peers, rt->flag_sync);
+    rt->steam_backend = std::make_unique<tetherless::net::LiveSteamApiBackend>(rt->logger);
+    rt->transport = std::make_unique<tetherless::net::SteamSessionTransport>(
+        *rt->steam_backend, rt->peers);
+    rt->bridge = std::make_unique<tetherless::game::SessionBridge>(
+        rt->logger, rt->peers, rt->flag_sync, *rt->transport);
 
     const HMODULE main_mod = GetModuleHandleW(nullptr);
     if (main_mod != nullptr) {
@@ -89,15 +97,19 @@ DWORD WINAPI mod_worker_proc(LPVOID param) {
                 const std::span<const uint8_t> image(
                     reinterpret_cast<const uint8_t*>(base),
                     nt->OptionalHeader.SizeOfImage);
-                if (!rt->bridge->initialize(image, base)) {
+                if (!rt->bridge->initialize(image, base, rt->config)) {
                     rt->logger.error("Core", "SessionBridge initialization failed");
                 }
             }
         }
     }
 
-    if (rt->stop_event != nullptr) {
-        WaitForSingleObject(rt->stop_event, INFINITE);
+    while (rt->stop_event != nullptr && WaitForSingleObject(rt->stop_event, 25) == WAIT_TIMEOUT) {
+        if (!rt->steam_backend->is_ready()) {
+            (void)rt->steam_backend->try_bind();
+        } else {
+            rt->bridge->tick();
+        }
     }
 
     if (rt->bridge) {
@@ -142,8 +154,6 @@ void start_mod_runtime(HMODULE self_module) noexcept {
 }
 
 void stop_mod_runtime(bool process_terminating) noexcept {
-    // On process termination (reserved != nullptr), Windows has already terminated other
-    // threads (possibly holding heap/mutex locks). Never wait or run C++ destructors here.
     if (process_terminating) {
         return;
     }
@@ -170,7 +180,6 @@ void stop_mod_runtime(bool process_terminating) noexcept {
         CloseHandle(rt->stop_event);
         rt->stop_event = nullptr;
     }
-    // Only destroy runtime if worker cleanly exited; otherwise intentionally leak to avoid UAF.
     if (exited) {
         delete rt;
     }
@@ -184,7 +193,7 @@ ModEngineExtensionPlaceholder g_modengine_ext{};
 
 }  // namespace
 
-// ModEngine2 external extension entry point (matches ersc.dll export)
+// ModEngine2 external extension entry point
 extern "C" __declspec(dllexport) bool modengine_ext_init(void* /*connector*/, void** extension_out) {
     if (extension_out != nullptr) {
         *extension_out = &g_modengine_ext;

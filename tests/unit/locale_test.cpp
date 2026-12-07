@@ -5,7 +5,7 @@
 #include "core/locale.hpp"
 #include "test_config.hpp"
 
-namespace open_coop::core {
+namespace tetherless::core {
 namespace {
 
 TEST(LocaleTest, LoadsShippedEnglishJsonAndFormatsPlaceholders) {
@@ -34,4 +34,4 @@ TEST(LocaleTest, RejectsNonObjectOrNonStringValues) {
 }
 
 }  // namespace
-}  // namespace open_coop::core
+}  // namespace tetherless::core

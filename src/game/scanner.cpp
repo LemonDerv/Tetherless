@@ -5,7 +5,7 @@
 #include <limits>
 #include <string>
 
-namespace open_coop::game {
+namespace tetherless::game {
 
 namespace {
 
@@ -202,4 +202,4 @@ core::Result<uintptr_t> resolve_signature(
     return core::Result<uintptr_t>::err("Invalid ResolveMode");
 }
 
-}  // namespace open_coop::game
+}  // namespace tetherless::game

@@ -9,7 +9,7 @@
 
 #include "core/result.hpp"
 
-namespace open_coop::core {
+namespace tetherless::core {
 
 // Safe JSON locale repository (compatible with SeamlessCoop/locale/*.json).
 // Never aborts on missing keys or mismatched placeholder counts.
@@ -29,4 +29,4 @@ private:
     std::unordered_map<std::string, std::string> entries_;
 };
 
-}  // namespace open_coop::core
+}  // namespace tetherless::core

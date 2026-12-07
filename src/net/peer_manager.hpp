@@ -11,7 +11,7 @@
 
 #include "net/protocol.hpp"
 
-namespace open_coop::net {
+namespace tetherless::net {
 
 enum class PeerRole : uint8_t {
     host = 0,
@@ -61,4 +61,4 @@ private:
     std::unordered_map<uint64_t, PeerSlot> peers_;
 };
 
-}  // namespace open_coop::net
+}  // namespace tetherless::net

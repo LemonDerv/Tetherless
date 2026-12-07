@@ -5,7 +5,7 @@
 
 #include <nlohmann/json.hpp>
 
-namespace open_coop::core {
+namespace tetherless::core {
 
 Result<LocaleTable> LocaleTable::parse_json(std::string_view json_text) {
     try {
@@ -71,4 +71,4 @@ std::string LocaleTable::format(std::string_view key,
     return out;
 }
 
-}  // namespace open_coop::core
+}  // namespace tetherless::core

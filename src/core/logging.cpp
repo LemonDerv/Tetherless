@@ -2,7 +2,7 @@
 
 #include <chrono>
 
-namespace open_coop::core {
+namespace tetherless::core {
 
 namespace {
 
@@ -48,4 +48,4 @@ void Logger::log(LogLevel level, std::string_view subsystem, std::string_view me
     }
 }
 
-}  // namespace open_coop::core
+}  // namespace tetherless::core

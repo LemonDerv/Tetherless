@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace open_coop::features {
+namespace tetherless::features {
 
 void EventFlagSyncEngine::add_local_only_flag(uint32_t flag_id) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -133,4 +133,4 @@ core::Result<InboundChunkResult> EventFlagSyncEngine::on_inbound_chunk(const net
     return core::Result<InboundChunkResult>::ok(std::move(out));
 }
 
-}  // namespace open_coop::features
+}  // namespace tetherless::features

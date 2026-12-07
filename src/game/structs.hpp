@@ -5,7 +5,7 @@
 #include <limits>
 #include <type_traits>
 
-namespace open_coop::game::offsets {
+namespace tetherless::game::offsets {
 
 // Offsets observed statically from ersc.dll v2.0.3 analysis (target: eldenring.exe 2.7.2.0).
 // All accesses MUST check for nullptr before dereferencing (fixes Bug #7 abort-on-null).
@@ -67,4 +67,4 @@ requires(!std::is_void_v<T> && std::is_trivially_copyable_v<T>)
     return reinterpret_cast<T*>(base + offset);
 }
 
-}  // namespace open_coop::game::offsets
+}  // namespace tetherless::game::offsets

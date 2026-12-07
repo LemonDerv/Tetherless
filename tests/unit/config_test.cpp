@@ -5,7 +5,7 @@
 #include "core/config.hpp"
 #include "test_config.hpp"
 
-namespace open_coop::core {
+namespace tetherless::core {
 namespace {
 
 TEST(ConfigTest, ParsesShippedErscSettingsIni) {
@@ -53,4 +53,4 @@ TEST(ConfigTest, ParsesCustomPasswordAndScaling) {
 }
 
 }  // namespace
-}  // namespace open_coop::core
+}  // namespace tetherless::core

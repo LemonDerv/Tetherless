@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace open_coop::net {
+namespace tetherless::net {
 
 namespace {
 
@@ -319,4 +319,4 @@ core::Result<std::optional<std::vector<uint8_t>>> SnapshotReassembler::accept_ch
     return core::Result<std::optional<std::vector<uint8_t>>>::ok(std::move(combined));
 }
 
-}  // namespace open_coop::net
+}  // namespace tetherless::net
