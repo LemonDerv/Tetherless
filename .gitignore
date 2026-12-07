@@ -22,3 +22,4 @@ CMakeUserPresets.json
 re/
 *.gpr
 *.rep/
+build.cmd

@@ -45,22 +45,12 @@ endif()
 # Windows Mod DLL target (drop-in replacement for SeamlessCoop/ersc.dll)
 if(OPEN_COOP_BUILD_DLL AND WIN32)
   FetchContent_Declare(
-    zydis
-    GIT_REPOSITORY https://github.com/zyantific/zydis.git
-    GIT_TAG v4.1.0
-  )
-  set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
-  set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-  set(ZYDIS_BUILD_MAN OFF CACHE BOOL "" FORCE)
-  set(ZYDIS_BUILD_DOXYGEN OFF CACHE BOOL "" FORCE)
-
-  FetchContent_Declare(
     safetyhook
     GIT_REPOSITORY https://github.com/cursey/safetyhook.git
     GIT_TAG v0.6.4
   )
-  set(SAFETYHOOK_FETCH_ZYDIS OFF CACHE BOOL "" FORCE)
-  FetchContent_MakeAvailable(zydis safetyhook)
+  set(SAFETYHOOK_FETCH_ZYDIS ON CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(safetyhook)
 
   add_library(ersc SHARED
     src/core/dll_main.cpp
