@@ -10,15 +10,10 @@ out/
 *.exe
 *.obj
 *.log
-
-# IDE / local files
 .vscode/
 .idea/
 *.user
 *.suo
-CMakeUserPresets.json
-
-# Keep any local reverse-engineering artifacts out of git
 re/
 *.gpr
 *.rep/
