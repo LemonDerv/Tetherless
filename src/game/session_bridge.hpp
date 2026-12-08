@@ -96,12 +96,15 @@ private:
     void flush_outbound_flag_deltas();
     void poll_session_hotkeys();
     void capture_flag_snapshot_on_main_thread();
+    void observe_world_session_on_main_thread(const void* session_mgr) noexcept;
+    void sync_world_session_state();
     bool ensure_offline_socket_manager(void* session_mgr);
     void log_world_session_result(
         std::string_view op_label, bool ok, void* session_mgr, std::size_t handle_offset);
     void reset_session_buffers();
     void enqueue_world_host_session(uint64_t generation, uint32_t attempts_remaining = 15);
-    void enqueue_world_join_session(uint64_t host_steam_id, uint64_t generation, uint32_t attempts_remaining = 15);
+    void enqueue_world_join_session(
+        uint64_t er_session_lobby_id, uint64_t generation, uint32_t attempts_remaining = 15);
     void enqueue_world_leave_session();
     void log_relay_milestones();
 
@@ -121,12 +124,25 @@ private:
     mutable std::mutex outbound_deltas_mutex_{};
     std::deque<features::EventFlagDelta> outbound_flag_deltas_{};
 
+    struct ObservedWorldSession {
+        uint32_t state{0};
+        uint32_t status{0};
+        uint64_t er_lobby_id{0};
+        uint64_t generation{0};
+    };
+
     std::string coop_password_{};
     std::atomic<bool> initialized_{false};
     std::atomic<bool> pending_world_join_{false};
     std::atomic<uint64_t> world_session_generation_{0};
+    std::atomic<uint64_t> active_host_generation_{0};
+    mutable std::mutex world_obs_mutex_{};
+    ObservedWorldSession observed_world_{};
     std::atomic<bool> hooks_safely_removed_{true};
-    // Worker-thread-only relay milestone trackers (relative to per-session baseline)
+    // Worker-thread-only world-session & relay milestone trackers
+    uint32_t last_logged_world_state_{0};
+    uint32_t last_logged_world_status_{0};
+    uint64_t published_er_lobby_id_{0};
     uint64_t relay_outbound_baseline_{0};
     uint64_t relay_inbound_baseline_{0};
     uint64_t next_outbound_relay_log_{1};

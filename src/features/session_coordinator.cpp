@@ -32,6 +32,28 @@ core::Result<EventFlagDelta> decode_event_flag_delta(std::span<const uint8_t> pa
     return core::Result<EventFlagDelta>::ok(d);
 }
 
+std::vector<uint8_t> encode_world_join_info(WorldJoinInfo info) {
+    std::vector<uint8_t> out(8, 0);
+    for (std::size_t i = 0; i < 8; ++i) {
+        out[i] = static_cast<uint8_t>((info.er_session_lobby_id >> (i * 8U)) & 0xFFULL);
+    }
+    return out;
+}
+
+core::Result<WorldJoinInfo> decode_world_join_info(std::span<const uint8_t> payload) {
+    if (payload.size() != 8) {
+        return core::Result<WorldJoinInfo>::err("Invalid world_join_info payload size");
+    }
+    uint64_t lobby_id = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+        lobby_id |= (static_cast<uint64_t>(payload[i]) << (i * 8U));
+    }
+    if (!is_valid_steam_lobby_id(lobby_id)) {
+        return core::Result<WorldJoinInfo>::err("Invalid Steam Lobby CSteamID in world_join_info");
+    }
+    return core::Result<WorldJoinInfo>::ok(WorldJoinInfo{lobby_id});
+}
+
 void SessionCoordinator::set_snapshot_provider(SnapshotProvider provider) {
     std::lock_guard<std::mutex> lock(mutex_);
     snapshot_provider_ = std::move(provider);
@@ -55,6 +77,26 @@ void SessionCoordinator::set_peer_event_callback(PeerEventCallback cb) {
 void SessionCoordinator::set_handshake_callback(HandshakeCallback cb) {
     std::lock_guard<std::mutex> lock(mutex_);
     handshake_cb_ = std::move(cb);
+}
+
+void SessionCoordinator::set_world_join_info_callback(WorldJoinInfoCallback cb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    world_join_info_cb_ = std::move(cb);
+}
+
+void SessionCoordinator::set_host_world_join_info(std::optional<WorldJoinInfo> info) {
+    if (info.has_value() && !is_valid_steam_lobby_id(info->er_session_lobby_id)) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        host_world_join_info_ = info;
+    }
+    if (info.has_value() && transport_.state() == net::SessionState::hosting) {
+        const auto wire = encode_world_join_info(*info);
+        (void)transport_.broadcast_packet(
+            net::Channel::control, net::PacketId::session_settings, true, wire);
+    }
 }
 
 std::size_t SessionCoordinator::broadcast_flag_delta(EventFlagDelta delta) {
@@ -118,12 +160,40 @@ void SessionCoordinator::handle_peer_packet(
                 return;
             }
             HandshakeCallback cb{};
+            std::optional<WorldJoinInfo> join_info{};
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 cb = handshake_cb_;
+                if (session_state == net::SessionState::hosting) {
+                    join_info = host_world_join_info_;
+                }
             }
             if (cb) {
                 cb(sender.steam_id, sender.display_name);
+            }
+            if (join_info.has_value()) {
+                const auto wire = encode_world_join_info(*join_info);
+                (void)transport_.send_packet(
+                    sender.steam_id, net::Channel::control, net::PacketId::session_settings, true, wire);
+            }
+            break;
+        }
+        case net::PacketId::session_settings: {
+            // Only guests accept world-session join info, and strictly from the lobby host.
+            if (session_state != net::SessionState::connected || sender.role != net::PeerRole::host) {
+                return;
+            }
+            auto info = decode_world_join_info(pkt.payload);
+            if (!info) {
+                return;
+            }
+            WorldJoinInfoCallback cb{};
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                cb = world_join_info_cb_;
+            }
+            if (cb) {
+                cb(sender.steam_id, info.value());
             }
             break;
         }
@@ -224,9 +294,13 @@ void SessionCoordinator::tick(TimePoint now, std::size_t max_packets_per_tick) {
     std::vector<uint64_t> pending_snapshot_peers;
     std::vector<uint64_t> departed;
     PeerEventCallback peer_cb{};
+    std::optional<WorldJoinInfo> host_join_info{};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         peer_cb = peer_event_cb_;
+        if (session_state == net::SessionState::hosting) {
+            host_join_info = host_world_join_info_;
+        }
         for (const auto& p : current_peers) {
             if (!known_peers_.contains(p.steam_id)) {
                 known_peers_.insert(p.steam_id);
@@ -259,6 +333,11 @@ void SessionCoordinator::tick(TimePoint now, std::size_t max_packets_per_tick) {
         }
         (void)transport_.send_packet(
             p.steam_id, net::Channel::control, net::PacketId::session_handshake, true, handshake_payload);
+        if (host_join_info.has_value()) {
+            const auto wire = encode_world_join_info(*host_join_info);
+            (void)transport_.send_packet(
+                p.steam_id, net::Channel::control, net::PacketId::session_settings, true, wire);
+        }
     }
 
     // Clean up departed peers immediately (prevents stale retransmit work / leaks)
@@ -313,6 +392,7 @@ void SessionCoordinator::reset() {
         prev_peers.assign(known_peers_.begin(), known_peers_.end());
         known_peers_.clear();
         peers_needing_snapshot_.clear();
+        host_world_join_info_.reset();
     }
     for (uint64_t id : prev_peers) {
         flag_sync_.clear_peer_outbound(id);

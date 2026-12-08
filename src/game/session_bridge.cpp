@@ -43,8 +43,8 @@ struct OnBeJoinInfo {
     float pos_z{0.0F};
     float angle_y{0.0F};
     int32_t multiplay_role{-1};
-    uint32_t on_be_join_type{0xFFFFFFFFU};  // Default valid join type (>= 0xFFFFFFE4) matching 0x140A242F8
-    uint8_t flag_1c{0};
+    uint32_t on_be_join_type{0xFFFFFFFFU};  // Co-op summon role (-1, >= 0xFFFFFFE4) from 0x143B18230[0]
+    uint8_t flag_1c{1};                     // Co-op Furled Finger role code (1) from 0x143B18230[0]+0x0C
     uint8_t flag_1d{0};
     uint8_t flag_1e{0};
     uint8_t pad_1f{0};
@@ -82,6 +82,10 @@ constexpr std::size_t offset_session_mgr_join_handle = 0x28;
 constexpr std::size_t offset_session_mgr_net_state = 0x58;
 constexpr std::size_t offset_session_mgr_net_imp = 0x60;
 constexpr std::size_t offset_net_imp_socket_mgr = 0x708;
+constexpr std::size_t offset_net_imp_sessions_array = 0x728;  // NetworkSessionInterface (+0x710) + 0x18
+constexpr std::size_t offset_net_imp_sessions_count = 0x734;  // NetworkSessionInterface (+0x710) + 0x24
+constexpr std::size_t offset_session_steam_lobby_id = 0x568;  // DLNR3D::SessionSteam::m_ulSteamIDLobby
+constexpr uint32_t max_active_session_steam_entries = 16;
 
 constexpr uint32_t default_world_max_players = 4;
 constexpr std::size_t max_outbound_flag_deltas = 1024;
@@ -244,6 +248,58 @@ T read_field_safe(const void* base, std::size_t offset) noexcept {
     return val;
 }
 
+constexpr bool is_plausible_user_ptr(uintptr_t addr) noexcept {
+    constexpr uintptr_t min_user_va = 0x10000ULL;
+    constexpr uintptr_t max_user_va = 0x00007FFFFFFFFFFFULL;
+    return addr >= min_user_va && addr <= max_user_va && (addr % alignof(void*)) == 0;
+}
+
+uint64_t read_active_er_session_lobby_id_inner(const void* session_mgr) noexcept {
+    if (!is_plausible_user_ptr(reinterpret_cast<uintptr_t>(session_mgr))) {
+        return 0;
+    }
+    // Wait until CSSessionManagerImp::Update completes CreateLobby and assigns active state (+0x08 != 0).
+    if (read_field_safe<uint32_t>(session_mgr, offset_session_mgr_state) == 0U) {
+        return 0;
+    }
+    const uintptr_t net_imp_addr = read_field_safe<uintptr_t>(session_mgr, offset_session_mgr_net_imp);
+    if (!is_plausible_user_ptr(net_imp_addr)) {
+        return 0;
+    }
+    const void* net_imp = reinterpret_cast<const void*>(net_imp_addr);
+    const uint32_t count = read_field_safe<uint32_t>(net_imp, offset_net_imp_sessions_count);
+    if (count == 0U || count > max_active_session_steam_entries) {
+        return 0;
+    }
+    const uintptr_t array_addr = read_field_safe<uintptr_t>(net_imp, offset_net_imp_sessions_array);
+    if (!is_plausible_user_ptr(array_addr)) {
+        return 0;
+    }
+    const void* array_base = reinterpret_cast<const void*>(array_addr);
+    // Iterate newest-first (count - 1 down to 0) so the most recently created SessionSteam wins.
+    for (uint32_t idx = count; idx > 0U; --idx) {
+        const uintptr_t sess_addr =
+            read_field_safe<uintptr_t>(array_base, static_cast<std::size_t>(idx - 1U) * sizeof(uintptr_t));
+        if (!is_plausible_user_ptr(sess_addr)) {
+            continue;
+        }
+        const uint64_t lobby_id = read_field_safe<uint64_t>(
+            reinterpret_cast<const void*>(sess_addr), offset_session_steam_lobby_id);
+        if (features::is_valid_steam_lobby_id(lobby_id)) {
+            return lobby_id;
+        }
+    }
+    return 0;
+}
+
+uint64_t read_active_er_session_lobby_id(const void* session_mgr) noexcept {
+    __try {
+        return read_active_er_session_lobby_id_inner(session_mgr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
 }  // namespace
 
 void SessionBridge::save_extension_mid_detour(SafetyHookContext& ctx) noexcept {
@@ -386,6 +442,10 @@ void __fastcall SessionBridge::session_update_detour(void* self, void* fd4_time)
         if (hook != nullptr) {
             hook->call<void>(self, fd4_time);
         }
+
+        if (g_detours_enabled.load(std::memory_order_acquire) && bridge != nullptr && self != nullptr) {
+            bridge->observe_world_session_on_main_thread(self);
+        }
     } catch (...) {
         // Keep Elden Ring simulation loop resilient.
     }
@@ -405,6 +465,57 @@ void SessionBridge::capture_flag_snapshot_on_main_thread() {
     }
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
     cached_flag_snapshot_ = std::move(blob);
+}
+
+void SessionBridge::observe_world_session_on_main_thread(const void* session_mgr) noexcept {
+    const uint32_t state = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_state);
+    const uint32_t status = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_status);
+    const uint64_t current_gen = world_session_generation_.load(std::memory_order_acquire);
+    const uint64_t host_gen = active_host_generation_.load(std::memory_order_acquire);
+    const bool is_current_host = (host_gen != 0 && host_gen == current_gen);
+    const uint64_t er_lobby = is_current_host ? read_active_er_session_lobby_id(session_mgr) : 0ULL;
+
+    std::lock_guard<std::mutex> lock(world_obs_mutex_);
+    observed_world_.state = state;
+    observed_world_.status = status;
+    observed_world_.er_lobby_id = er_lobby;
+    observed_world_.generation = is_current_host ? host_gen : current_gen;
+}
+
+void SessionBridge::sync_world_session_state() {
+    const auto session_state = transport_.state();
+    if (session_state == net::SessionState::idle) {
+        return;
+    }
+
+    ObservedWorldSession snap{};
+    {
+        std::lock_guard<std::mutex> lock(world_obs_mutex_);
+        snap = observed_world_;
+    }
+
+    const uint64_t current_gen = world_session_generation_.load(std::memory_order_acquire);
+    if (snap.generation != current_gen) {
+        return;
+    }
+
+    if (snap.state != last_logged_world_state_ || snap.status != last_logged_world_status_) {
+        last_logged_world_state_ = snap.state;
+        last_logged_world_status_ = snap.status;
+        logger_.info("WorldSession",
+                     "CSSessionManagerImp state=" + std::to_string(snap.state) +
+                         ", status=" + std::to_string(snap.status) +
+                         (snap.er_lobby_id != 0 ? (", er_lobby=" + std::to_string(snap.er_lobby_id)) : ""));
+    }
+
+    if (session_state == net::SessionState::hosting &&
+        snap.er_lobby_id != 0 &&
+        snap.er_lobby_id != published_er_lobby_id_) {
+        published_er_lobby_id_ = snap.er_lobby_id;
+        coordinator_.set_host_world_join_info(features::WorldJoinInfo{snap.er_lobby_id});
+        logger_.info("WorldSession",
+                     "Published host Elden Ring game lobby " + std::to_string(snap.er_lobby_id) + " to guests");
+    }
 }
 
 void SessionBridge::install_singleton_capture_hook(
@@ -603,17 +714,21 @@ void SessionBridge::wire_coordinator_callbacks() {
                 logger_.info("Session",
                              "Peer joined lobby: " + name + " (" + std::to_string(peer_id) + ")");
                 snapshot_capture_requested_.store(true, std::memory_order_release);
-                if (pending_world_join_.load(std::memory_order_acquire)) {
-                    const auto peer = peers_.find_peer(peer_id);
-                    if (peer && peer->role == net::PeerRole::host &&
-                        pending_world_join_.exchange(false, std::memory_order_acq_rel)) {
-                        const uint64_t gen = world_session_generation_.load(std::memory_order_acquire);
-                        enqueue_world_join_session(peer_id, gen);
-                    }
-                }
             } else {
                 logger_.info("Session",
                              "Peer left lobby: " + std::to_string(peer_id));
+            }
+        });
+
+    coordinator_.set_world_join_info_callback(
+        [this](uint64_t host_id, features::WorldJoinInfo info) {
+            if (pending_world_join_.exchange(false, std::memory_order_acq_rel)) {
+                const uint64_t gen = world_session_generation_.load(std::memory_order_acquire);
+                logger_.info("WorldSession",
+                             "Received host Elden Ring game lobby " +
+                                 std::to_string(info.er_session_lobby_id) +
+                                 " from host " + std::to_string(host_id) + "; triggering JoinSession");
+                enqueue_world_join_session(info.er_session_lobby_id, gen);
             }
         });
 
@@ -725,6 +840,14 @@ void SessionBridge::log_world_session_result(
 }
 
 void SessionBridge::reset_session_buffers() {
+    active_host_generation_.store(0, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(world_obs_mutex_);
+        observed_world_ = {};
+    }
+    last_logged_world_state_ = 0;
+    last_logged_world_status_ = 0;
+    published_er_lobby_id_ = 0;
     coordinator_.reset();
     vanilla_relay_.clear();
     const auto st = vanilla_relay_.stats();
@@ -773,6 +896,9 @@ void SessionBridge::enqueue_world_host_session(uint64_t generation, uint32_t att
 
             const CreateSessionOpts opts{};
             const bool ok = create_fn(session_mgr, 0, default_world_max_players, &opts);
+            if (ok && still_current()) {
+                active_host_generation_.store(generation, std::memory_order_release);
+            }
             log_world_session_result(
                 "CSSessionManagerImp::CreateSession", ok, session_mgr, offset_session_mgr_create_handle);
         });
@@ -782,9 +908,11 @@ void SessionBridge::enqueue_world_host_session(uint64_t generation, uint32_t att
 }
 
 void SessionBridge::enqueue_world_join_session(
-    uint64_t host_steam_id, uint64_t generation, uint32_t attempts_remaining) {
-    if (targets_.functions.session_mgr_join_va == 0 || host_steam_id == 0) {
-        logger_.warning("WorldSession", "Cannot trigger JoinSession: target or host SteamID missing");
+    uint64_t er_session_lobby_id, uint64_t generation, uint32_t attempts_remaining) {
+    if (targets_.functions.session_mgr_join_va == 0 ||
+        !features::is_valid_steam_lobby_id(er_session_lobby_id)) {
+        logger_.warning("WorldSession",
+                        "Cannot trigger JoinSession: target unresolved or invalid Elden Ring lobby ID");
         return;
     }
     const auto join_fn = reinterpret_cast<JoinSessionFn>(targets_.functions.session_mgr_join_va);
@@ -792,7 +920,7 @@ void SessionBridge::enqueue_world_join_session(
                                    ? reinterpret_cast<SetOnBeJoinInfoFn>(targets_.functions.session_set_on_be_join_va)
                                    : nullptr;
     const bool queued = main_thread_queue_.enqueue_priority(
-        [this, join_fn, on_be_join_fn, host_steam_id, generation, attempts_remaining](void* session_mgr) {
+        [this, join_fn, on_be_join_fn, er_session_lobby_id, generation, attempts_remaining](void* session_mgr) {
             auto still_current = [&]() noexcept {
                 return session_mgr != nullptr &&
                        g_detours_enabled.load(std::memory_order_acquire) &&
@@ -812,7 +940,7 @@ void SessionBridge::enqueue_world_join_session(
             const uint32_t pre_net_state = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_net_state);
             if (pre_net_state == 1U) {
                 if (attempts_remaining > 0U) {
-                    enqueue_world_join_session(host_steam_id, generation, attempts_remaining - 1U);
+                    enqueue_world_join_session(er_session_lobby_id, generation, attempts_remaining - 1U);
                 } else {
                     logger_.error("WorldSession",
                                   "Aborting JoinSession: SteamSocketManager remained initializing (net_state=1)");
@@ -824,12 +952,12 @@ void SessionBridge::enqueue_world_join_session(
                 const OnBeJoinInfo join_info{};
                 on_be_join_fn(nullptr, &join_info);
             }
-            const uint64_t host_id_buf = host_steam_id;
-            const SteamIdSpan span{&host_id_buf, &host_id_buf + 1};
+            const uint64_t lobby_id_buf = er_session_lobby_id;
+            const SteamIdSpan span{&lobby_id_buf, &lobby_id_buf + 1};
             const CreateSessionOpts opts{};
             const bool ok = join_fn(session_mgr, 0, &span, default_world_max_players, &opts);
             log_world_session_result(
-                "CSSessionManagerImp::JoinSession(host=" + std::to_string(host_steam_id) + ")",
+                "CSSessionManagerImp::JoinSession(er_lobby=" + std::to_string(er_session_lobby_id) + ")",
                 ok, session_mgr, offset_session_mgr_join_handle);
         });
     if (!queued) {
@@ -905,6 +1033,9 @@ void SessionBridge::poll_session_hotkeys() {
                 continue;
             }
             pending_world_join_.store(false, std::memory_order_release);
+            if (transport_.state() != net::SessionState::idle) {
+                enqueue_world_leave_session();
+            }
             auto res = transport_.host_session(coop_password_);
             if (res) {
                 const uint64_t gen = world_session_generation_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
@@ -921,24 +1052,17 @@ void SessionBridge::poll_session_hotkeys() {
                 continue;
             }
             pending_world_join_.store(false, std::memory_order_release);
+            if (transport_.state() != net::SessionState::idle) {
+                enqueue_world_leave_session();
+            }
             auto res = transport_.join_session_by_password(coop_password_);
             if (res) {
-                const uint64_t gen = world_session_generation_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+                (void)world_session_generation_.fetch_add(1U, std::memory_order_acq_rel);
                 reset_session_buffers();
+                pending_world_join_.store(true, std::memory_order_release);
                 logger_.info("Session", "Joined Tetherless lobby " + std::to_string(res.value()));
-                uint64_t host_id = 0;
-                for (const auto& p : peers_.snapshot_connected_peers()) {
-                    if (p.role == net::PeerRole::host) {
-                        host_id = p.steam_id;
-                        break;
-                    }
-                }
-                if (host_id != 0) {
-                    enqueue_world_join_session(host_id, gen);
-                } else {
-                    pending_world_join_.store(true, std::memory_order_release);
-                    logger_.info("WorldSession", "Waiting for lobby host metadata before triggering JoinSession");
-                }
+                logger_.info("WorldSession",
+                             "Waiting for host Elden Ring game lobby ID before triggering JoinSession");
             } else {
                 logger_.error("Session", "Join failed: " + res.error());
             }
@@ -1063,6 +1187,7 @@ void SessionBridge::tick() {
     poll_session_hotkeys();
     flush_outbound_flag_deltas();
     coordinator_.tick(features::SessionCoordinator::Clock::now(), 64);
+    sync_world_session_state();
     log_relay_milestones();
 }
 
@@ -1076,6 +1201,7 @@ bool SessionBridge::shutdown() noexcept {
         g_active_bridge.store(nullptr, std::memory_order_release);
         g_active_save_ext.store(nullptr, std::memory_order_release);
         pending_world_join_.store(false, std::memory_order_release);
+        active_host_generation_.store(0, std::memory_order_release);
         world_session_generation_.fetch_add(1U, std::memory_order_acq_rel);
         hooks_.disable_all();
 
@@ -1093,10 +1219,18 @@ bool SessionBridge::shutdown() noexcept {
         coordinator_.set_flag_delta_callback({});
         coordinator_.set_peer_event_callback({});
         coordinator_.set_handshake_callback({});
+        coordinator_.set_world_join_info_callback({});
         coordinator_.reset();
         transport_.leave_session();
         main_thread_queue_.clear();
         vanilla_relay_.clear();
+        {
+            std::lock_guard<std::mutex> lock(world_obs_mutex_);
+            observed_world_ = {};
+        }
+        last_logged_world_state_ = 0;
+        last_logged_world_status_ = 0;
+        published_er_lobby_id_ = 0;
         {
             std::lock_guard<std::mutex> lock(outbound_deltas_mutex_);
             outbound_flag_deltas_.clear();

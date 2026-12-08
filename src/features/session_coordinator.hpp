@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <span>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -18,6 +20,28 @@ namespace tetherless::features {
 
 [[nodiscard]] std::vector<uint8_t> encode_event_flag_delta(EventFlagDelta delta);
 [[nodiscard]] core::Result<EventFlagDelta> decode_event_flag_delta(std::span<const uint8_t> payload);
+
+struct WorldJoinInfo {
+    uint64_t er_session_lobby_id{0};
+};
+
+// Validates that a 64-bit CSteamID is a genuine Steam Lobby ID
+// (non-zero AccountID, valid EUniverse 1..4, k_EAccountTypeChat == 8, k_EChatInstanceFlagLobby == 0x40000).
+[[nodiscard]] constexpr bool is_valid_steam_lobby_id(uint64_t steam_id) noexcept {
+    const uint32_t account_id = static_cast<uint32_t>(steam_id & 0xFFFFFFFFULL);
+    const uint32_t account_instance = static_cast<uint32_t>((steam_id >> 32U) & 0xFFFFFULL);
+    const uint32_t account_type = static_cast<uint32_t>((steam_id >> 52U) & 0xFULL);
+    const uint32_t universe = static_cast<uint32_t>((steam_id >> 56U) & 0xFFULL);
+    constexpr uint32_t account_type_chat = 8U;
+    constexpr uint32_t chat_instance_flag_lobby = 0x40000U;
+    return account_id != 0U &&
+           universe >= 1U && universe <= 4U &&
+           account_type == account_type_chat &&
+           (account_instance & chat_instance_flag_lobby) != 0U;
+}
+
+[[nodiscard]] std::vector<uint8_t> encode_world_join_info(WorldJoinInfo info);
+[[nodiscard]] core::Result<WorldJoinInfo> decode_world_join_info(std::span<const uint8_t> payload);
 
 struct CoordinatorStats {
     uint64_t snapshots_started{0};
@@ -41,11 +65,14 @@ public:
     using FlagDeltaCallback = std::function<void(uint64_t sender_steam_id, EventFlagDelta delta)>;
     using PeerEventCallback = std::function<void(uint64_t peer_steam_id, const std::string& display_name, bool joined)>;
     using HandshakeCallback = std::function<void(uint64_t sender_steam_id, const std::string& display_name)>;
+    using WorldJoinInfoCallback = std::function<void(uint64_t host_steam_id, WorldJoinInfo info)>;
 
     SessionCoordinator(net::PeerManager& peers,
                        EventFlagSyncEngine& flag_sync,
                        net::SteamSessionTransport& transport) noexcept
         : peers_(peers), flag_sync_(flag_sync), transport_(transport) {}
+
+    ~SessionCoordinator() = default;
 
     SessionCoordinator(const SessionCoordinator&) = delete;
     SessionCoordinator& operator=(const SessionCoordinator&) = delete;
@@ -57,6 +84,10 @@ public:
     void set_flag_delta_callback(FlagDeltaCallback cb);
     void set_peer_event_callback(PeerEventCallback cb);
     void set_handshake_callback(HandshakeCallback cb);
+    void set_world_join_info_callback(WorldJoinInfoCallback cb);
+
+    // Publishes the Host's live Elden Ring SessionSteam lobby ID and broadcasts it to connected guests.
+    void set_host_world_join_info(std::optional<WorldJoinInfo> info);
 
     // Broadcasts a single event-flag delta if allowed by EventFlagSyncEngine filter rules.
     std::size_t broadcast_flag_delta(EventFlagDelta delta);
@@ -90,6 +121,8 @@ private:
     FlagDeltaCallback flag_delta_cb_{};
     PeerEventCallback peer_event_cb_{};
     HandshakeCallback handshake_cb_{};
+    WorldJoinInfoCallback world_join_info_cb_{};
+    std::optional<WorldJoinInfo> host_world_join_info_{};
     std::unordered_set<uint64_t> known_peers_{};
     std::unordered_set<uint64_t> peers_needing_snapshot_{};
     CoordinatorStats stats_{};
