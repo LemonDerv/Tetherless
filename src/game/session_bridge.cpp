@@ -12,15 +12,62 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
+
+#include "features/event_flag_memory.hpp"
 
 namespace tetherless::game {
 
 namespace {
 
+// Verified Elden Ring v2.7.2.0 x64 ABI structs & function signatures
+struct CreateSessionOpts {
+    uint16_t flags{0};
+    uint16_t pad{0};
+    uint32_t mode{2};  // Matches caller 0x1406F8E63 ({0, 0, 2})
+};
+static_assert(sizeof(CreateSessionOpts) == 8, "CreateSessionOpts must be 8 bytes");
+
+struct SteamIdSpan {
+    const uint64_t* begin{nullptr};
+    const uint64_t* end{nullptr};
+};
+
+using FindOrCreateConnFn = void*(__fastcall*)(void* conn_mgr, uint64_t steam_id, const void* buf, uint32_t len);
+using DeliverInboundFn = void(__fastcall*)(void* conn, const void* buf, uint32_t len);
+using CreateSessionFn = bool(__fastcall*)(
+    void* session_mgr, uint8_t flag, uint32_t max_players, const CreateSessionOpts* opts);
+using JoinSessionFn = bool(__fastcall*)(
+    void* session_mgr, uint8_t on_be_join_type, const SteamIdSpan* steam_id_span,
+    uint32_t max_players, const CreateSessionOpts* opts);
+using LeaveSessionFn = void(__fastcall*)(void* session_mgr);
+
+// Verified SteamConnectionManager & CSSessionManagerImp field offsets
+constexpr std::size_t offset_conn_mgr_list_begin = 0xB8;
+constexpr std::size_t offset_conn_mgr_list_end = 0xC0;
+constexpr std::size_t offset_conn_remote_steam_id = 0x138;
+constexpr std::size_t max_steam_connections_scan = 64;
+
+constexpr std::size_t offset_session_mgr_state = 0x08;
+constexpr std::size_t offset_session_mgr_status = 0x0C;
+constexpr std::size_t offset_session_mgr_create_handle = 0x24;
+constexpr std::size_t offset_session_mgr_join_handle = 0x28;
+constexpr std::size_t offset_session_mgr_net_imp = 0x60;
+constexpr std::size_t offset_net_imp_socket_mgr = 0x708;
+
+constexpr uint32_t default_world_max_players = 4;
+constexpr std::size_t max_outbound_flag_deltas = 1024;
+
 // Active-detour counter and enable gate so shutdown() disables all hooks and waits
-// for in-flight detours to exit before freeing SafetyHookMid stub/trampoline memory.
+// for in-flight detours to exit before freeing SafetyHook stub/trampoline memory.
 std::atomic<bool> g_detours_enabled{false};
 std::atomic<uint32_t> g_active_detours{0};
+std::atomic<SessionBridge*> g_active_bridge{nullptr};
+
+std::atomic<SafetyHookInline*> g_send_p2p_trampoline{nullptr};
+std::atomic<SafetyHookInline*> g_poll_p2p_trampoline{nullptr};
+std::atomic<SafetyHookInline*> g_set_flag_trampoline{nullptr};
+std::atomic<SafetyHookInline*> g_session_update_trampoline{nullptr};
 
 class ScopedDetourGuard {
 public:
@@ -35,8 +82,6 @@ public:
     ScopedDetourGuard& operator=(const ScopedDetourGuard&) = delete;
 };
 
-// Immortal static double-buffer for save extension string so the mid-hook detour
-// atomically reads a consistent (ptr, len) snapshot with zero heap reallocation or UAF.
 struct SaveExtSnapshot {
     std::array<wchar_t, 128> text{};
     std::size_t length{0};
@@ -56,7 +101,6 @@ void publish_save_extension(std::wstring_view wide_ext) noexcept {
     g_active_save_ext.store(&slot, std::memory_order_release);
 }
 
-// Immortal static singleton capture slots so SafetyHookMid detours never touch heap state.
 struct StaticCaptureSlot {
     std::atomic<uintptr_t> address{0};
     std::atomic<CaptureRegister> reg{CaptureRegister::rax};
@@ -126,6 +170,51 @@ bool is_game_window_focused() noexcept {
     return fg_pid == GetCurrentProcessId();
 }
 
+void* find_steam_connection_by_id(void* conn_mgr, uint64_t steam_id) noexcept {
+    if (conn_mgr == nullptr || steam_id == 0) {
+        return nullptr;
+    }
+    const auto* base = static_cast<const uint8_t*>(conn_mgr);
+    uintptr_t begin_addr = 0;
+    uintptr_t end_addr = 0;
+    std::memcpy(&begin_addr, base + offset_conn_mgr_list_begin, sizeof(begin_addr));
+    std::memcpy(&end_addr, base + offset_conn_mgr_list_end, sizeof(end_addr));
+    if (begin_addr == 0 || end_addr <= begin_addr ||
+        (begin_addr % alignof(void*)) != 0 ||
+        ((end_addr - begin_addr) % sizeof(void*)) != 0) {
+        return nullptr;
+    }
+
+    const std::size_t count = std::min<std::size_t>(
+        static_cast<std::size_t>((end_addr - begin_addr) / sizeof(void*)),
+        max_steam_connections_scan);
+    const auto* entries = reinterpret_cast<const uintptr_t*>(begin_addr);
+    for (std::size_t i = 0; i < count; ++i) {
+        const uintptr_t conn_addr = entries[i];
+        if (conn_addr == 0) {
+            continue;
+        }
+        uint64_t remote_id = 0;
+        std::memcpy(
+            &remote_id,
+            reinterpret_cast<const uint8_t*>(conn_addr) + offset_conn_remote_steam_id,
+            sizeof(remote_id));
+        if (remote_id == steam_id) {
+            return reinterpret_cast<void*>(conn_addr);
+        }
+    }
+    return nullptr;
+}
+
+template <typename T>
+T read_field_safe(const void* base, std::size_t offset) noexcept {
+    T val{};
+    if (base != nullptr) {
+        std::memcpy(&val, static_cast<const uint8_t*>(base) + offset, sizeof(val));
+    }
+    return val;
+}
+
 }  // namespace
 
 void SessionBridge::save_extension_mid_detour(SafetyHookContext& ctx) noexcept {
@@ -138,6 +227,155 @@ void SessionBridge::save_extension_mid_detour(SafetyHookContext& ctx) noexcept {
         ctx.rdx = reinterpret_cast<uintptr_t>(snap->text.data());
         ctx.r8 = static_cast<uintptr_t>(snap->length);
     }
+}
+
+bool __fastcall SessionBridge::send_p2p_detour(
+    void* self, uint64_t dest_steam_id, const void* buf, uint32_t len) noexcept {
+    ScopedDetourGuard guard;
+    try {
+        auto* bridge = g_active_bridge.load(std::memory_order_acquire);
+        if (g_detours_enabled.load(std::memory_order_acquire) &&
+            bridge != nullptr &&
+            dest_steam_id != 0 &&
+            buf != nullptr &&
+            len >= net::min_vanilla_datagram_bytes &&
+            len <= net::max_vanilla_datagram_bytes &&
+            bridge->peers_.find_peer(dest_steam_id).has_value()) {
+            const std::span<const uint8_t> payload(static_cast<const uint8_t*>(buf), len);
+            auto sent = bridge->transport_.send_packet(
+                dest_steam_id, net::Channel::game_unreliable, net::PacketId::vanilla_game_relay, false, payload);
+            if (sent && sent.value()) {
+                bridge->vanilla_relay_.record_outbound_relayed();
+                return true;
+            }
+        }
+        auto* hook = g_send_p2p_trampoline.load(std::memory_order_acquire);
+        if (hook != nullptr) {
+            return hook->call<bool>(self, dest_steam_id, buf, len);
+        }
+    } catch (...) {
+        // Never allow C++ exceptions to cross game engine detour boundary.
+    }
+    return false;
+}
+
+void __fastcall SessionBridge::poll_p2p_detour(void* self, uint64_t time_val) noexcept {
+    ScopedDetourGuard guard;
+    try {
+        auto* hook = g_poll_p2p_trampoline.load(std::memory_order_acquire);
+        if (hook != nullptr) {
+            hook->call<void>(self, time_val);
+        }
+
+        auto* bridge = g_active_bridge.load(std::memory_order_acquire);
+        if (!g_detours_enabled.load(std::memory_order_acquire) || bridge == nullptr || self == nullptr) {
+            return;
+        }
+        const auto& fns = bridge->targets_.functions;
+        if (fns.steam_conn_deliver_inbound_va == 0) {
+            return;
+        }
+
+        const auto frames = bridge->vanilla_relay_.drain_inbound(64);
+        if (frames.empty()) {
+            return;
+        }
+
+        const auto find_or_create = reinterpret_cast<FindOrCreateConnFn>(fns.steam_conn_find_or_create_va);
+        const auto deliver = reinterpret_cast<DeliverInboundFn>(fns.steam_conn_deliver_inbound_va);
+
+        uint64_t delivered_count = 0;
+        for (const auto& frame : frames) {
+            if (frame.payload.size() < net::min_vanilla_datagram_bytes ||
+                frame.payload.size() > net::max_vanilla_datagram_bytes) {
+                continue;
+            }
+            void* conn = find_steam_connection_by_id(self, frame.sender_steam_id);
+            if (conn == nullptr && find_or_create != nullptr) {
+                conn = find_or_create(
+                    self, frame.sender_steam_id, frame.payload.data(),
+                    static_cast<uint32_t>(frame.payload.size()));
+            }
+            if (conn != nullptr) {
+                deliver(conn, frame.payload.data(), static_cast<uint32_t>(frame.payload.size()));
+                ++delivered_count;
+            }
+        }
+        if (delivered_count > 0) {
+            bridge->vanilla_relay_.record_inbound_delivered(delivered_count);
+        }
+    } catch (...) {
+        // Keep game network thread resilient.
+    }
+}
+
+void __fastcall SessionBridge::set_event_flag_detour(
+    void* self, uint32_t flag_id, uint32_t raw_state) noexcept {
+    ScopedDetourGuard guard;
+    try {
+        auto* hook = g_set_flag_trampoline.load(std::memory_order_acquire);
+        if (hook != nullptr) {
+            hook->call<void>(self, flag_id, raw_state);
+        }
+
+        auto* bridge = g_active_bridge.load(std::memory_order_acquire);
+        if (!g_detours_enabled.load(std::memory_order_acquire) || bridge == nullptr || self == nullptr) {
+            return;
+        }
+        g_capture_slots[static_cast<std::size_t>(SingletonId::event_flag_man)].address.store(
+            reinterpret_cast<uintptr_t>(self), std::memory_order_release);
+
+        // Queue delta for worker thread (only when in a multiplayer session; never call Steamworks on main thread).
+        if (!features::is_applying_remote_event_flag() &&
+            bridge->flag_sync_.mode() != features::SyncMode::solo) {
+            const bool state = (raw_state != 0U);
+            std::lock_guard<std::mutex> lock(bridge->outbound_deltas_mutex_);
+            if (bridge->outbound_flag_deltas_.size() >= max_outbound_flag_deltas) {
+                bridge->outbound_flag_deltas_.pop_front();
+            }
+            bridge->outbound_flag_deltas_.push_back(features::EventFlagDelta{flag_id, state});
+        }
+    } catch (...) {
+        // Never throw across game engine hook boundary.
+    }
+}
+
+void __fastcall SessionBridge::session_update_detour(void* self, void* fd4_time) noexcept {
+    ScopedDetourGuard guard;
+    try {
+        auto* bridge = g_active_bridge.load(std::memory_order_acquire);
+        if (g_detours_enabled.load(std::memory_order_acquire) && bridge != nullptr && self != nullptr) {
+            g_capture_slots[static_cast<std::size_t>(SingletonId::session_manager)].address.store(
+                reinterpret_cast<uintptr_t>(self), std::memory_order_release);
+            if (bridge->snapshot_capture_requested_.exchange(false, std::memory_order_acq_rel)) {
+                bridge->capture_flag_snapshot_on_main_thread();
+            }
+            (void)bridge->main_thread_queue_.drain_and_execute(self, 32);
+        }
+
+        auto* hook = g_session_update_trampoline.load(std::memory_order_acquire);
+        if (hook != nullptr) {
+            hook->call<void>(self, fd4_time);
+        }
+    } catch (...) {
+        // Keep Elden Ring simulation loop resilient.
+    }
+}
+
+void SessionBridge::capture_flag_snapshot_on_main_thread() {
+    const uintptr_t flag_addr =
+        g_capture_slots[static_cast<std::size_t>(SingletonId::event_flag_man)].address.load(
+            std::memory_order_acquire);
+    const auto desc = features::inspect_event_flag_man(flag_addr);
+    if (!desc) {
+        return;
+    }
+    auto blob = features::capture_event_flag_snapshot(*desc);
+    if (blob.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    cached_flag_snapshot_ = std::move(blob);
 }
 
 void SessionBridge::install_singleton_capture_hook(
@@ -177,7 +415,196 @@ void SessionBridge::install_singleton_capture_hook(
     }
 }
 
+void SessionBridge::install_milestone4_hooks() {
+    const auto& fns = targets_.functions;
+
+    // Create inline hook disabled -> publish trampoline -> enable (zero race window).
+    auto install_and_publish = [&](std::string_view name,
+                                   uintptr_t target_va,
+                                   void* detour,
+                                   std::shared_ptr<SafetyHookInline>& member_slot,
+                                   std::atomic<SafetyHookInline*>& global_slot) -> bool {
+        auto res = hooks_.install_inline(
+            name, reinterpret_cast<void*>(target_va), detour, safetyhook::InlineHook::StartDisabled);
+        if (!res) {
+            logger_.warning("Hooks", res.error());
+            return false;
+        }
+        member_slot = res.value();
+        global_slot.store(member_slot.get(), std::memory_order_release);
+        if (!member_slot->enable()) {
+            global_slot.store(nullptr, std::memory_order_release);
+            member_slot.reset();
+            logger_.warning("Hooks", "Failed to enable inline hook: " + std::string(name));
+            return false;
+        }
+        return true;
+    };
+
+    if (fns.has_steam_relay_targets()) {
+        if (install_and_publish(
+                "steam_conn_send_p2p",
+                fns.steam_conn_mgr_send_p2p_va,
+                reinterpret_cast<void*>(&SessionBridge::send_p2p_detour),
+                send_p2p_hook_,
+                g_send_p2p_trampoline)) {
+            logger_.info("VanillaRelay",
+                         "Hooked SteamConnectionManager::SendP2P at " +
+                             format_hex(fns.steam_conn_mgr_send_p2p_va));
+        }
+        if (install_and_publish(
+                "steam_conn_poll_p2p",
+                fns.steam_conn_mgr_poll_p2p_va,
+                reinterpret_cast<void*>(&SessionBridge::poll_p2p_detour),
+                poll_p2p_hook_,
+                g_poll_p2p_trampoline)) {
+            logger_.info("VanillaRelay",
+                         "Hooked SteamConnectionManager::PollP2P at " +
+                             format_hex(fns.steam_conn_mgr_poll_p2p_va) +
+                             " (deliver=" + format_hex(fns.steam_conn_deliver_inbound_va) + ")");
+        }
+    } else {
+        logger_.warning("VanillaRelay", "SteamConnectionManager P2P targets incomplete; vanilla relay disabled");
+    }
+
+    if (fns.event_flag_set_va != 0) {
+        if (install_and_publish(
+                "event_flag_set",
+                fns.event_flag_set_va,
+                reinterpret_cast<void*>(&SessionBridge::set_event_flag_detour),
+                set_flag_hook_,
+                g_set_flag_trampoline)) {
+            logger_.info("FlagSync",
+                         "Hooked CSFD4VirtualMemoryFlag::SetFlag at " +
+                             format_hex(fns.event_flag_set_va));
+        }
+    } else {
+        logger_.warning("FlagSync", "CSFD4VirtualMemoryFlag::SetFlag target not found");
+    }
+
+    if (fns.has_session_lifecycle_targets()) {
+        if (install_and_publish(
+                "session_mgr_update",
+                fns.session_mgr_update_va,
+                reinterpret_cast<void*>(&SessionBridge::session_update_detour),
+                session_update_hook_,
+                g_session_update_trampoline)) {
+            logger_.info("WorldSession",
+                         "Hooked CSSessionManagerImp::Update at " +
+                             format_hex(fns.session_mgr_update_va) +
+                             " (create=" + format_hex(fns.session_mgr_create_va) +
+                             ", join=" + format_hex(fns.session_mgr_join_va) +
+                             ", leave=" + format_hex(fns.session_mgr_leave_va) + ")");
+        }
+    } else {
+        logger_.warning("WorldSession", "CSSessionManagerImp lifecycle targets incomplete");
+    }
+}
+
+void SessionBridge::wire_coordinator_callbacks() {
+    transport_.set_vanilla_relay_callback(
+        [this](uint64_t sender_steam_id, std::span<const uint8_t> payload) {
+            (void)vanilla_relay_.enqueue_inbound(sender_steam_id, payload);
+        });
+
+    // Main-thread-safe snapshot provider: requests fresh main-thread capture and returns
+    // immutable cached snapshot (eliminates cross-thread data race on CSFD4VirtualMemoryFlag).
+    coordinator_.set_snapshot_provider([this]() -> std::vector<uint8_t> {
+        snapshot_capture_requested_.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(snapshot_mutex_);
+        return cached_flag_snapshot_;
+    });
+
+    coordinator_.set_snapshot_applied_callback(
+        [this](uint64_t host_id, std::span<const uint8_t> blob) {
+            std::vector<uint8_t> copy(blob.begin(), blob.end());
+            const bool queued = main_thread_queue_.enqueue_priority(
+                [this, host_id, data = std::move(copy)](void* /*session_mgr*/) {
+                    const uintptr_t flag_addr =
+                        g_capture_slots[static_cast<std::size_t>(SingletonId::event_flag_man)].address.load(
+                            std::memory_order_acquire);
+                    const auto desc = features::inspect_event_flag_man(flag_addr);
+                    if (desc && features::apply_event_flag_snapshot(*desc, data)) {
+                        logger_.info("FlagSync",
+                                     "Applied live event-flag snapshot (" + std::to_string(data.size()) +
+                                         " bytes) from host " + std::to_string(host_id));
+                    } else {
+                        logger_.warning("FlagSync",
+                                        "Skipped event-flag snapshot apply (size mismatch or manager not ready)");
+                    }
+                });
+            if (!queued) {
+                logger_.warning("FlagSync", "Priority main-thread queue full; dropped event-flag snapshot apply");
+            }
+        });
+
+    coordinator_.set_flag_delta_callback(
+        [this](uint64_t sender_id, features::EventFlagDelta delta) {
+            const bool queued = main_thread_queue_.enqueue([this, sender_id, delta](void* /*session_mgr*/) {
+                if (!g_detours_enabled.load(std::memory_order_acquire)) {
+                    return;
+                }
+                const uintptr_t flag_addr =
+                    g_capture_slots[static_cast<std::size_t>(SingletonId::event_flag_man)].address.load(
+                        std::memory_order_acquire);
+                auto* hook = g_set_flag_trampoline.load(std::memory_order_acquire);
+                if (flag_addr == 0 || hook == nullptr) {
+                    return;
+                }
+                features::ScopedRemoteFlagApplyGuard guard;
+                hook->call<void>(
+                    reinterpret_cast<void*>(flag_addr),
+                    delta.flag_id,
+                    static_cast<uint32_t>(delta.state ? 1U : 0U));
+                logger_.debug("FlagSync",
+                              "Applied live flag delta " + std::to_string(delta.flag_id) + "=" +
+                                  (delta.state ? "1" : "0") + " from " + std::to_string(sender_id));
+            });
+            if (!queued) {
+                logger_.debug("FlagSync", "Main-thread flag delta queue full; dropped delta");
+            }
+        });
+
+    coordinator_.set_peer_event_callback(
+        [this](uint64_t peer_id, const std::string& name, bool joined) {
+            if (joined) {
+                logger_.info("Session",
+                             "Peer joined lobby: " + name + " (" + std::to_string(peer_id) + ")");
+                snapshot_capture_requested_.store(true, std::memory_order_release);
+                if (pending_world_join_.load(std::memory_order_acquire)) {
+                    const auto peer = peers_.find_peer(peer_id);
+                    if (peer && peer->role == net::PeerRole::host &&
+                        pending_world_join_.exchange(false, std::memory_order_acq_rel)) {
+                        enqueue_world_join_session(peer_id);
+                    }
+                }
+            } else {
+                logger_.info("Session",
+                             "Peer left lobby: " + std::to_string(peer_id));
+            }
+        });
+
+    coordinator_.set_handshake_callback(
+        [this](uint64_t sender_id, const std::string& name) {
+            logger_.info("P2P",
+                         "Two-way Tetherless P2P handshake verified with " + name +
+                             " (" + std::to_string(sender_id) + ")");
+        });
+}
+
 void SessionBridge::sync_captured_singletons() {
+    // Atomic fallback read of verified .data CSSessionManagerImp* global if constructed pre-hook.
+    if (targets_.functions.session_mgr_global_va != 0 &&
+        g_capture_slots[static_cast<std::size_t>(SingletonId::session_manager)].address.load(
+            std::memory_order_acquire) == 0) {
+        const auto* global_slot = reinterpret_cast<const uintptr_t*>(targets_.functions.session_mgr_global_va);
+        const uintptr_t global_ptr = std::atomic_ref<const uintptr_t>(*global_slot).load(std::memory_order_acquire);
+        if (global_ptr != 0) {
+            g_capture_slots[static_cast<std::size_t>(SingletonId::session_manager)].address.store(
+                global_ptr, std::memory_order_release);
+        }
+    }
+
     for (std::size_t i = 0; i < SingletonRegistry::slot_count; ++i) {
         const uintptr_t addr = g_capture_slots[i].address.load(std::memory_order_acquire);
         if (addr == 0) {
@@ -191,6 +618,105 @@ void SessionBridge::sync_captured_singletons() {
                          std::string("Captured live ") + singleton_name(id) + " instance at " +
                              format_hex(addr));
         }
+    }
+}
+
+void SessionBridge::flush_outbound_flag_deltas() {
+    std::vector<features::EventFlagDelta> batch;
+    {
+        std::lock_guard<std::mutex> lock(outbound_deltas_mutex_);
+        const std::size_t take = std::min<std::size_t>(64, outbound_flag_deltas_.size());
+        if (take == 0) {
+            return;
+        }
+        batch.reserve(take);
+        for (std::size_t i = 0; i < take; ++i) {
+            batch.push_back(outbound_flag_deltas_.front());
+            outbound_flag_deltas_.pop_front();
+        }
+    }
+    for (const auto& delta : batch) {
+        (void)coordinator_.broadcast_flag_delta(delta);
+    }
+}
+
+void SessionBridge::enqueue_world_host_session() {
+    if (targets_.functions.session_mgr_create_va == 0) {
+        logger_.warning("WorldSession", "Cannot trigger CreateSession: target unresolved");
+        return;
+    }
+    const auto create_fn = reinterpret_cast<CreateSessionFn>(targets_.functions.session_mgr_create_va);
+    const bool queued = main_thread_queue_.enqueue_priority([this, create_fn](void* session_mgr) {
+        if (session_mgr == nullptr) {
+            return;
+        }
+        const CreateSessionOpts opts{};
+        const bool ok = create_fn(session_mgr, 0, default_world_max_players, &opts);
+        const uint32_t state = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_state);
+        const uint32_t status = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_status);
+        const uint32_t room_handle = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_create_handle);
+        const void* net_imp = read_field_safe<void*>(session_mgr, offset_session_mgr_net_imp);
+        const uintptr_t sock_mgr = net_imp != nullptr
+                                       ? read_field_safe<uintptr_t>(net_imp, offset_net_imp_socket_mgr)
+                                       : 0;
+        logger_.info("WorldSession",
+                     std::string("CSSessionManagerImp::CreateSession -> ") + (ok ? "OK" : "FALSE") +
+                         " (state=" + std::to_string(state) + ", status=" + std::to_string(status) +
+                         ", room_handle=" + std::to_string(room_handle) +
+                         ", socket_mgr=" + format_hex(sock_mgr) + ")");
+    });
+    if (!queued) {
+        logger_.error("WorldSession", "Priority main-thread queue full; CreateSession could not be queued");
+    }
+}
+
+void SessionBridge::enqueue_world_join_session(uint64_t host_steam_id) {
+    if (targets_.functions.session_mgr_join_va == 0 || host_steam_id == 0) {
+        logger_.warning("WorldSession", "Cannot trigger JoinSession: target or host SteamID missing");
+        return;
+    }
+    const auto join_fn = reinterpret_cast<JoinSessionFn>(targets_.functions.session_mgr_join_va);
+    const bool queued = main_thread_queue_.enqueue_priority([this, join_fn, host_steam_id](void* session_mgr) {
+        if (session_mgr == nullptr) {
+            return;
+        }
+        const uint64_t host_id_buf = host_steam_id;
+        const SteamIdSpan span{&host_id_buf, &host_id_buf + 1};
+        const CreateSessionOpts opts{};
+        const bool ok = join_fn(session_mgr, 0, &span, default_world_max_players, &opts);
+        const uint32_t state = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_state);
+        const uint32_t status = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_status);
+        const uint32_t join_handle = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_join_handle);
+        const void* net_imp = read_field_safe<void*>(session_mgr, offset_session_mgr_net_imp);
+        const uintptr_t sock_mgr = net_imp != nullptr
+                                       ? read_field_safe<uintptr_t>(net_imp, offset_net_imp_socket_mgr)
+                                       : 0;
+        logger_.info("WorldSession",
+                     std::string("CSSessionManagerImp::JoinSession(host=") +
+                         std::to_string(host_steam_id) + ") -> " + (ok ? "OK" : "FALSE") +
+                         " (state=" + std::to_string(state) + ", status=" + std::to_string(status) +
+                         ", join_handle=" + std::to_string(join_handle) +
+                         ", socket_mgr=" + format_hex(sock_mgr) + ")");
+    });
+    if (!queued) {
+        logger_.error("WorldSession", "Priority main-thread queue full; JoinSession could not be queued");
+    }
+}
+
+void SessionBridge::enqueue_world_leave_session() {
+    if (targets_.functions.session_mgr_leave_va == 0) {
+        return;
+    }
+    const auto leave_fn = reinterpret_cast<LeaveSessionFn>(targets_.functions.session_mgr_leave_va);
+    const bool queued = main_thread_queue_.enqueue_priority([this, leave_fn](void* session_mgr) {
+        if (session_mgr == nullptr) {
+            return;
+        }
+        leave_fn(session_mgr);
+        logger_.info("WorldSession", "Invoked CSSessionManagerImp::LeaveSession");
+    });
+    if (!queued) {
+        logger_.error("WorldSession", "Priority main-thread queue full; LeaveSession could not be queued");
     }
 }
 
@@ -214,10 +740,18 @@ void SessionBridge::poll_session_hotkeys() {
                 logger_.warning("Session", "Set cooppassword in tetherless_settings.ini before hosting (F9)");
                 continue;
             }
-            coordinator_.reset();
+            pending_world_join_.store(false, std::memory_order_release);
             auto res = transport_.host_session(coop_password_);
             if (res) {
+                coordinator_.reset();
+                vanilla_relay_.clear();
+                {
+                    std::lock_guard<std::mutex> lock(outbound_deltas_mutex_);
+                    outbound_flag_deltas_.clear();
+                }
+                snapshot_capture_requested_.store(true, std::memory_order_release);
                 logger_.info("Session", "Hosting Tetherless lobby " + std::to_string(res.value()));
+                enqueue_world_host_session();
             } else {
                 logger_.error("Session", "Host failed: " + res.error());
             }
@@ -226,17 +760,43 @@ void SessionBridge::poll_session_hotkeys() {
                 logger_.warning("Session", "Set cooppassword in tetherless_settings.ini before joining (F10)");
                 continue;
             }
-            coordinator_.reset();
             auto res = transport_.join_session_by_password(coop_password_);
             if (res) {
+                coordinator_.reset();
+                vanilla_relay_.clear();
+                {
+                    std::lock_guard<std::mutex> lock(outbound_deltas_mutex_);
+                    outbound_flag_deltas_.clear();
+                }
                 logger_.info("Session", "Joined Tetherless lobby " + std::to_string(res.value()));
+                uint64_t host_id = 0;
+                for (const auto& p : peers_.snapshot_connected_peers()) {
+                    if (p.role == net::PeerRole::host) {
+                        host_id = p.steam_id;
+                        break;
+                    }
+                }
+                if (host_id != 0) {
+                    pending_world_join_.store(false, std::memory_order_release);
+                    enqueue_world_join_session(host_id);
+                } else {
+                    pending_world_join_.store(true, std::memory_order_release);
+                    logger_.info("WorldSession", "Waiting for lobby host metadata before triggering JoinSession");
+                }
             } else {
                 logger_.error("Session", "Join failed: " + res.error());
             }
         } else if (i == 2) {  // F11: Leave session
+            pending_world_join_.store(false, std::memory_order_release);
             if (transport_.state() != net::SessionState::idle) {
+                enqueue_world_leave_session();
                 transport_.leave_session();
                 coordinator_.reset();
+                vanilla_relay_.clear();
+                {
+                    std::lock_guard<std::mutex> lock(outbound_deltas_mutex_);
+                    outbound_flag_deltas_.clear();
+                }
                 logger_.info("Session", "Left Tetherless lobby");
             }
         }
@@ -269,9 +829,39 @@ bool SessionBridge::initialize(
     }
     const auto& pe = pe_res.value();
 
+    // 1. Dynamically resolve core Elden Ring vtables & Milestone 4 function targets
+    auto resolve_and_log = [&](std::string_view rtti, std::optional<ResolvedVTable>& slot) {
+        auto vt = resolve_rtti_vtable(pe, rtti);
+        if (vt) {
+            logger_.info("RTTI",
+                         std::string(rtti) + " -> vtable " + format_hex(vt.value().vtable_va) +
+                             " (" + std::to_string(vt.value().slots.size()) + " slots)");
+            slot = std::move(vt).value();
+        } else {
+            logger_.warning("RTTI", vt.error());
+        }
+    };
+
+    resolve_and_log(".?AVMTInternalThreadSteamSocketManager@DLNW3D@@", targets_.steam_socket_manager_vt);
+    resolve_and_log(".?AVSteamConnectionManager@DLNW3D@@", targets_.steam_connection_manager_vt);
+    resolve_and_log(".?AVCSSessionManagerImp@CS@@", targets_.session_manager_vt);
+    resolve_and_log(".?AVCSFD4VirtualMemoryFlag@CS@@", targets_.event_flag_man_vt);
+    if (!targets_.event_flag_man_vt.has_value()) {
+        resolve_and_log(".?AVCSEventFlagMan@CS@@", targets_.event_flag_man_vt);
+    }
+    resolve_and_log(".?AVWorldChrManImp@CS@@", targets_.world_chr_man_vt);
+    resolve_and_log(".?AVCSRegulationManagerImp@CS@@", targets_.regulation_manager_vt);
+    resolve_and_log(".?AVSoloParamRepositoryImp@CS@@", targets_.solo_param_repo_vt);
+
+    targets_.functions = resolve_game_functions(
+        pe, targets_.steam_connection_manager_vt, targets_.session_manager_vt);
+
+    // 2. Wire callbacks before exposing bridge & enabling detours
+    wire_coordinator_callbacks();
+    g_active_bridge.store(this, std::memory_order_release);
     g_detours_enabled.store(true, std::memory_order_release);
 
-    // 1. Save-file isolation (.sl2 -> custom extension, e.g. .tl2 or .co2)
+    // 3. Save-file isolation (.sl2 -> custom extension, e.g. .tl2 or .co2)
     auto ext_res = features::format_wide_save_extension(config.save_file_extension);
     const std::wstring wide_ext = ext_res ? std::move(ext_res).value() : L".tl2";
     if (!ext_res) {
@@ -299,60 +889,17 @@ bool SessionBridge::initialize(
         logger_.warning("SaveIsolation", sl2_site.error());
     }
 
-    // 2. Dynamically resolve core Elden Ring vtables via MSVC RTTI
-    auto resolve_and_log = [&](std::string_view rtti, std::optional<ResolvedVTable>& slot) {
-        auto vt = resolve_rtti_vtable(pe, rtti);
-        if (vt) {
-            logger_.info("RTTI",
-                         std::string(rtti) + " -> vtable " + format_hex(vt.value().vtable_va) +
-                             " (" + std::to_string(vt.value().slots.size()) + " slots)");
-            slot = std::move(vt).value();
-        } else {
-            logger_.warning("RTTI", vt.error());
-        }
-    };
-
-    resolve_and_log(".?AVMTInternalThreadSteamSocketManager@DLNW3D@@", targets_.steam_socket_manager_vt);
-    resolve_and_log(".?AVSteamConnectionManager@DLNW3D@@", targets_.steam_connection_manager_vt);
-    resolve_and_log(".?AVCSSessionManagerImp@CS@@", targets_.session_manager_vt);
-    resolve_and_log(".?AVCSFD4VirtualMemoryFlag@CS@@", targets_.event_flag_man_vt);
-    if (!targets_.event_flag_man_vt.has_value()) {
-        resolve_and_log(".?AVCSEventFlagMan@CS@@", targets_.event_flag_man_vt);
-    }
-    resolve_and_log(".?AVWorldChrManImp@CS@@", targets_.world_chr_man_vt);
-    resolve_and_log(".?AVCSRegulationManagerImp@CS@@", targets_.regulation_manager_vt);
-    resolve_and_log(".?AVSoloParamRepositoryImp@CS@@", targets_.solo_param_repo_vt);
-
-    // 3. Install post-construction capture hooks for live singleton pointers
+    // 4. Install post-construction capture hooks + Milestone 4 inline hooks
     install_singleton_capture_hook(SingletonId::steam_socket_manager, targets_.steam_socket_manager_vt, pe);
     install_singleton_capture_hook(SingletonId::session_manager, targets_.session_manager_vt, pe);
     install_singleton_capture_hook(SingletonId::event_flag_man, targets_.event_flag_man_vt, pe);
     install_singleton_capture_hook(SingletonId::world_chr_man, targets_.world_chr_man_vt, pe);
     install_singleton_capture_hook(SingletonId::regulation_manager, targets_.regulation_manager_vt, pe);
     install_singleton_capture_hook(SingletonId::solo_param_repo, targets_.solo_param_repo_vt, pe);
-
-    // 4. Wire inbound vanilla relay + event-flag sync logging callbacks
-    transport_.set_vanilla_relay_callback(
-        [this](uint64_t /*sender_steam_id*/, std::span<const uint8_t> /*payload*/) {
-            relayed_vanilla_frames_.fetch_add(1, std::memory_order_relaxed);
-        });
-
-    coordinator_.set_snapshot_applied_callback(
-        [this](uint64_t host_id, std::span<const uint8_t> blob) {
-            logger_.info("FlagSync",
-                         "Received complete event-flag snapshot (" + std::to_string(blob.size()) +
-                             " bytes) from host " + std::to_string(host_id));
-        });
-
-    coordinator_.set_flag_delta_callback(
-        [this](uint64_t sender_id, features::EventFlagDelta delta) {
-            logger_.debug("FlagSync",
-                          "Received flag delta " + std::to_string(delta.flag_id) + "=" +
-                              (delta.state ? "1" : "0") + " from " + std::to_string(sender_id));
-        });
+    install_milestone4_hooks();
 
     logger_.info("SessionBridge",
-                 "Tetherless Milestone 3 bridge initialized (hotkeys: F9=Host, F10=Join, F11=Leave)");
+                 "Tetherless Milestone 4 bridge initialized (hotkeys: F9=Host, F10=Join, F11=Leave)");
     return true;
 }
 
@@ -362,44 +909,79 @@ void SessionBridge::tick() {
     }
     sync_captured_singletons();
     poll_session_hotkeys();
+    flush_outbound_flag_deltas();
     coordinator_.tick(features::SessionCoordinator::Clock::now(), 64);
 }
 
-void SessionBridge::shutdown() noexcept {
+bool SessionBridge::shutdown() noexcept {
     if (!initialized_.exchange(false, std::memory_order_acq_rel)) {
-        return;
+        return hooks_safely_removed_.load(std::memory_order_acquire);
     }
     try {
-        transport_.set_vanilla_relay_callback({});
-        coordinator_.set_snapshot_provider({});
-        coordinator_.set_snapshot_applied_callback({});
-        coordinator_.set_flag_delta_callback({});
-        coordinator_.reset();
-        transport_.leave_session();
-
-        // Phase 1: Gate detours and unpatch target instructions while stubs remain mapped.
+        // Phase 1: Gate detours & unpatch target instructions FIRST while callbacks & trampolines stay alive.
         g_detours_enabled.store(false, std::memory_order_release);
+        g_active_bridge.store(nullptr, std::memory_order_release);
         g_active_save_ext.store(nullptr, std::memory_order_release);
+        pending_world_join_.store(false, std::memory_order_release);
         hooks_.disable_all();
 
-        // Phase 2: Wait briefly for any preempted in-flight detour to exit before freeing stubs.
-        const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+        // Phase 2: Wait for all in-flight detours to exit before tearing down callbacks/trampolines.
+        const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
         while (g_active_detours.load(std::memory_order_acquire) != 0 &&
                std::chrono::steady_clock::now() < drain_deadline) {
             Sleep(1);
         }
 
-        // Phase 3: Destroy SafetyHook instances only once active detours drained.
-        if (g_active_detours.load(std::memory_order_acquire) == 0) {
-            hooks_.remove_all();
+        // Phase 3: Now safe to tear down coordinator, transport, and queues.
+        transport_.set_vanilla_relay_callback({});
+        coordinator_.set_snapshot_provider({});
+        coordinator_.set_snapshot_applied_callback({});
+        coordinator_.set_flag_delta_callback({});
+        coordinator_.set_peer_event_callback({});
+        coordinator_.set_handshake_callback({});
+        coordinator_.reset();
+        transport_.leave_session();
+        main_thread_queue_.clear();
+        vanilla_relay_.clear();
+        {
+            std::lock_guard<std::mutex> lock(outbound_deltas_mutex_);
+            outbound_flag_deltas_.clear();
         }
+        {
+            std::lock_guard<std::mutex> lock(snapshot_mutex_);
+            cached_flag_snapshot_.clear();
+        }
+
+        const bool drained = (g_active_detours.load(std::memory_order_acquire) == 0);
+        hooks_safely_removed_.store(drained, std::memory_order_release);
+
+        if (drained) {
+            // Brief quiescent grace period so any thread exiting m_stub/trampoline epilogue finishes
+            // before SafetyHook frees stub/trampoline pages on hot-unload.
+            Sleep(50);
+            g_send_p2p_trampoline.store(nullptr, std::memory_order_release);
+            g_poll_p2p_trampoline.store(nullptr, std::memory_order_release);
+            g_set_flag_trampoline.store(nullptr, std::memory_order_release);
+            g_session_update_trampoline.store(nullptr, std::memory_order_release);
+            send_p2p_hook_.reset();
+            poll_p2p_hook_.reset();
+            set_flag_hook_.reset();
+            session_update_hook_.reset();
+            hooks_.remove_all();
+            logger_.info("SessionBridge", "Removed all hooks cleanly");
+        } else {
+            logger_.warning("SessionBridge",
+                            "Active detour did not drain within 500ms; keeping trampolines pinned");
+        }
+
         for (auto& slot : g_capture_slots) {
             slot.address.store(0, std::memory_order_release);
         }
         singletons_.clear_all();
-        logger_.info("SessionBridge", "Removed all hooks cleanly");
+        return drained;
     } catch (...) {
-        // Destructor/shutdown boundary is noexcept; swallow unexpected logging exceptions.
+        hooks_safely_removed_.store(false, std::memory_order_release);
+        return false;
     }
 }
 

@@ -5,7 +5,8 @@ namespace tetherless::game {
 core::Result<std::shared_ptr<SafetyHookInline>> HookManager::install_inline(
     std::string_view name,
     void* target,
-    void* detour) {
+    void* detour,
+    safetyhook::InlineHook::Flags flags) {
     if (target == nullptr || detour == nullptr) {
         return core::Result<std::shared_ptr<SafetyHookInline>>::err(
             "Hook target or detour is null for: " + std::string(name));
@@ -20,7 +21,7 @@ core::Result<std::shared_ptr<SafetyHookInline>> HookManager::install_inline(
     }
 
     // Create hook outside mutex_ to avoid AB-BA lock inversion with SafetyHook's internal mutex/trap_threads().
-    auto created = safetyhook::create_inline(target, detour);
+    auto created = safetyhook::create_inline(target, detour, flags);
     if (!created) {
         return core::Result<std::shared_ptr<SafetyHookInline>>::err("SafetyHookInline failed to install: " + key);
     }
@@ -29,11 +30,13 @@ core::Result<std::shared_ptr<SafetyHookInline>> HookManager::install_inline(
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto [it, inserted] = inline_hooks_.emplace(key, handle);
-        if (!inserted) {
-            return core::Result<std::shared_ptr<SafetyHookInline>>::err("Duplicate inline hook name: " + key);
+        if (inserted) {
+            return core::Result<std::shared_ptr<SafetyHookInline>>::ok(it->second);
         }
-        return core::Result<std::shared_ptr<SafetyHookInline>>::ok(it->second);
     }
+    // Destroy rejected duplicate outside mutex_ to prevent AB-BA lock inversion with trap_threads().
+    handle.reset();
+    return core::Result<std::shared_ptr<SafetyHookInline>>::err("Duplicate inline hook name: " + key);
 }
 
 core::Result<std::shared_ptr<SafetyHookMid>> HookManager::install_mid(
@@ -62,11 +65,13 @@ core::Result<std::shared_ptr<SafetyHookMid>> HookManager::install_mid(
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto [it, inserted] = mid_hooks_.emplace(key, handle);
-        if (!inserted) {
-            return core::Result<std::shared_ptr<SafetyHookMid>>::err("Duplicate mid-hook name: " + key);
+        if (inserted) {
+            return core::Result<std::shared_ptr<SafetyHookMid>>::ok(it->second);
         }
-        return core::Result<std::shared_ptr<SafetyHookMid>>::ok(it->second);
     }
+    // Destroy rejected duplicate outside mutex_ to prevent AB-BA lock inversion with trap_threads().
+    handle.reset();
+    return core::Result<std::shared_ptr<SafetyHookMid>>::err("Duplicate mid-hook name: " + key);
 }
 
 std::shared_ptr<SafetyHookInline> HookManager::find_inline(std::string_view name) const {

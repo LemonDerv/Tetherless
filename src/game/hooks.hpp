@@ -30,7 +30,8 @@ public:
     [[nodiscard]] core::Result<std::shared_ptr<SafetyHookInline>> install_inline(
         std::string_view name,
         void* target,
-        void* detour);
+        void* detour,
+        safetyhook::InlineHook::Flags flags = safetyhook::InlineHook::Default);
 
     [[nodiscard]] core::Result<std::shared_ptr<SafetyHookMid>> install_mid(
         std::string_view name,

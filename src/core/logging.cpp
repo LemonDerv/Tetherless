@@ -43,7 +43,7 @@ void Logger::log(LogLevel level, std::string_view subsystem, std::string_view me
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
 
     file_ << '[' << ms << "ms][" << level_tag(level) << "][" << subsystem << "] " << message << '\n';
-    if (level >= LogLevel::error) {
+    if (level >= LogLevel::info) {
         file_.flush();
     }
 }

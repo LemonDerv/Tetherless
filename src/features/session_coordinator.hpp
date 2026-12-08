@@ -39,6 +39,8 @@ public:
     using SnapshotProvider = std::function<std::vector<uint8_t>()>;
     using SnapshotAppliedCallback = std::function<void(uint64_t host_steam_id, std::span<const uint8_t> blob)>;
     using FlagDeltaCallback = std::function<void(uint64_t sender_steam_id, EventFlagDelta delta)>;
+    using PeerEventCallback = std::function<void(uint64_t peer_steam_id, const std::string& display_name, bool joined)>;
+    using HandshakeCallback = std::function<void(uint64_t sender_steam_id, const std::string& display_name)>;
 
     SessionCoordinator(net::PeerManager& peers,
                        EventFlagSyncEngine& flag_sync,
@@ -53,6 +55,8 @@ public:
     void set_snapshot_provider(SnapshotProvider provider);
     void set_snapshot_applied_callback(SnapshotAppliedCallback cb);
     void set_flag_delta_callback(FlagDeltaCallback cb);
+    void set_peer_event_callback(PeerEventCallback cb);
+    void set_handshake_callback(HandshakeCallback cb);
 
     // Broadcasts a single event-flag delta if allowed by EventFlagSyncEngine filter rules.
     std::size_t broadcast_flag_delta(EventFlagDelta delta);
@@ -84,6 +88,8 @@ private:
     SnapshotProvider snapshot_provider_{};
     SnapshotAppliedCallback snapshot_applied_cb_{};
     FlagDeltaCallback flag_delta_cb_{};
+    PeerEventCallback peer_event_cb_{};
+    HandshakeCallback handshake_cb_{};
     std::unordered_set<uint64_t> known_peers_{};
     std::unordered_set<uint64_t> peers_needing_snapshot_{};
     CoordinatorStats stats_{};

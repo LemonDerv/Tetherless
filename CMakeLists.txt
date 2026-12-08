@@ -30,12 +30,16 @@ add_library(tetherless_core STATIC
   src/net/protocol.cpp
   src/net/peer_manager.cpp
   src/net/steam_transport.cpp
+  src/net/vanilla_relay.cpp
   src/features/event_flag_sync.cpp
+  src/features/event_flag_memory.cpp
   src/features/save_isolation.cpp
   src/features/session_coordinator.cpp
   src/game/scanner.cpp
   src/game/rtti_resolver.cpp
   src/game/singleton_resolver.cpp
+  src/game/game_functions.cpp
+  src/game/main_thread_queue.cpp
 )
 
 target_include_directories(tetherless_core PUBLIC
@@ -143,6 +147,7 @@ if(TETHERLESS_BUILD_TESTS)
     tests/unit/singleton_resolver_test.cpp
     tests/unit/session_coordinator_test.cpp
     tests/unit/steam_exports_test.cpp
+    tests/unit/milestone4_test.cpp
   )
 
   target_link_libraries(tetherless_tests PRIVATE

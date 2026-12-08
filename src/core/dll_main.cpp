@@ -68,6 +68,7 @@ DWORD WINAPI mod_worker_proc(LPVOID param) {
         return 0;
     }
 
+    bool safe_to_unload = false;
     try {
         const auto base_dir = get_module_directory(rt->self_module);
         rt->logger.open_file(base_dir / "tetherless.log");
@@ -128,13 +129,19 @@ DWORD WINAPI mod_worker_proc(LPVOID param) {
             }
         }
 
-        rt->bridge.shutdown();
-    } catch (const std::exception& ex) {
-        rt->logger.error("Core", std::string("Unhandled exception in worker thread: ") + ex.what());
-        rt->bridge.shutdown();
+        safe_to_unload = rt->bridge.shutdown();
+    } catch (const std::exception&) {
+        try {
+            rt->logger.error("Core", "Unhandled std::exception in worker thread");
+        } catch (...) {
+        }
+        safe_to_unload = rt->bridge.shutdown();
     } catch (...) {
-        rt->logger.error("Core", "Unhandled unknown exception in worker thread");
-        rt->bridge.shutdown();
+        try {
+            rt->logger.error("Core", "Unhandled unknown exception in worker thread");
+        } catch (...) {
+        }
+        safe_to_unload = rt->bridge.shutdown();
     }
 
     // Worker owns final ModRuntime teardown (never called under OS loader lock).
@@ -153,10 +160,14 @@ DWORD WINAPI mod_worker_proc(LPVOID param) {
         CloseHandle(rt->stop_event);
         rt->stop_event = nullptr;
     }
-    delete rt;
 
-    if (pinned != nullptr) {
-        FreeLibraryAndExitThread(pinned, 0);
+    // Only destroy hooks & unmap DLL if all active detours drained cleanly; otherwise
+    // intentionally keep ModRuntime and DLL pinned until process exit to prevent UAF.
+    if (safe_to_unload) {
+        delete rt;
+        if (pinned != nullptr) {
+            FreeLibraryAndExitThread(pinned, 0);
+        }
     }
     return 0;
 }

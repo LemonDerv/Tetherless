@@ -1,6 +1,7 @@
 #include "features/session_coordinator.hpp"
 
 #include <algorithm>
+#include <array>
 #include <vector>
 
 namespace tetherless::features {
@@ -44,6 +45,16 @@ void SessionCoordinator::set_snapshot_applied_callback(SnapshotAppliedCallback c
 void SessionCoordinator::set_flag_delta_callback(FlagDeltaCallback cb) {
     std::lock_guard<std::mutex> lock(mutex_);
     flag_delta_cb_ = std::move(cb);
+}
+
+void SessionCoordinator::set_peer_event_callback(PeerEventCallback cb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    peer_event_cb_ = std::move(cb);
+}
+
+void SessionCoordinator::set_handshake_callback(HandshakeCallback cb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    handshake_cb_ = std::move(cb);
 }
 
 std::size_t SessionCoordinator::broadcast_flag_delta(EventFlagDelta delta) {
@@ -101,6 +112,21 @@ void SessionCoordinator::handle_peer_packet(
     const net::PeerInfo& sender,
     const net::DecodedPacket& pkt) {
     switch (pkt.header.packet_id) {
+        case net::PacketId::session_handshake: {
+            if (session_state != net::SessionState::hosting &&
+                session_state != net::SessionState::connected) {
+                return;
+            }
+            HandshakeCallback cb{};
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                cb = handshake_cb_;
+            }
+            if (cb) {
+                cb(sender.steam_id, sender.display_name);
+            }
+            break;
+        }
         case net::PacketId::event_flag_snapshot_chunk: {
             // Only guests accept full world snapshots, and strictly from the session host.
             if (session_state != net::SessionState::connected || sender.role != net::PeerRole::host) {
@@ -194,15 +220,19 @@ void SessionCoordinator::tick(TimePoint now, std::size_t max_packets_per_tick) {
         active_ids.insert(p.steam_id);
     }
 
+    std::vector<net::PeerInfo> newly_joined_peers;
     std::vector<uint64_t> pending_snapshot_peers;
     std::vector<uint64_t> departed;
+    PeerEventCallback peer_cb{};
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (uint64_t id : active_ids) {
-            if (!known_peers_.contains(id)) {
-                known_peers_.insert(id);
+        peer_cb = peer_event_cb_;
+        for (const auto& p : current_peers) {
+            if (!known_peers_.contains(p.steam_id)) {
+                known_peers_.insert(p.steam_id);
+                newly_joined_peers.push_back(p);
                 if (session_state == net::SessionState::hosting) {
-                    peers_needing_snapshot_.insert(id);
+                    peers_needing_snapshot_.insert(p.steam_id);
                 }
             }
         }
@@ -221,8 +251,21 @@ void SessionCoordinator::tick(TimePoint now, std::size_t max_packets_per_tick) {
         }
     }
 
+    // Notify and send a Tetherless P2P handshake to every newly discovered lobby peer
+    constexpr std::array<uint8_t, 4> handshake_payload = {'T', 'L', 'H', 'S'};
+    for (const auto& p : newly_joined_peers) {
+        if (peer_cb) {
+            peer_cb(p.steam_id, p.display_name, true);
+        }
+        (void)transport_.send_packet(
+            p.steam_id, net::Channel::control, net::PacketId::session_handshake, true, handshake_payload);
+    }
+
     // Clean up departed peers immediately (prevents stale retransmit work / leaks)
     for (uint64_t id : departed) {
+        if (peer_cb) {
+            peer_cb(id, "", false);
+        }
         flag_sync_.clear_peer_outbound(id);
     }
 
