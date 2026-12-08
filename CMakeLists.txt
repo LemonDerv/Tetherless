@@ -5,7 +5,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(TETHERLESS_BUILD_DLL "Build the Windows ersc.dll mod target" ON)
+if(WIN32 AND NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+  message(FATAL_ERROR "Tetherless requires a 64-bit (x64) Windows toolchain for eldenring.exe.")
+endif()
+
+option(TETHERLESS_BUILD_DLL "Build the Windows tetherless.dll mod target" ON)
+option(TETHERLESS_BUILD_LAUNCHER "Build the Windows tetherless_launcher.exe target" ON)
 option(TETHERLESS_BUILD_TESTS "Build GoogleTest unit test suite" ON)
 
 include(FetchContent)
@@ -27,8 +32,10 @@ add_library(tetherless_core STATIC
   src/net/steam_transport.cpp
   src/features/event_flag_sync.cpp
   src/features/save_isolation.cpp
+  src/features/session_coordinator.cpp
   src/game/scanner.cpp
   src/game/rtti_resolver.cpp
+  src/game/singleton_resolver.cpp
 )
 
 target_include_directories(tetherless_core PUBLIC
@@ -70,6 +77,8 @@ if(TETHERLESS_BUILD_DLL AND WIN32)
   target_compile_definitions(tetherless PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
+    UNICODE
+    _UNICODE
   )
 
   if(MSVC)
@@ -82,6 +91,30 @@ if(TETHERLESS_BUILD_DLL AND WIN32)
     OUTPUT_NAME "tetherless"
     PREFIX ""
   )
+endif()
+
+# Clean-room Windows Launcher (sets SteamAppId=1245620 and injects tetherless.dll)
+if(TETHERLESS_BUILD_LAUNCHER AND WIN32)
+  add_executable(tetherless_launcher WIN32
+    launcher/main.cpp
+  )
+
+  target_compile_definitions(tetherless_launcher PRIVATE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    UNICODE
+    _UNICODE
+  )
+
+  if(MSVC)
+    target_compile_options(tetherless_launcher PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /EHsc)
+  else()
+    target_compile_options(tetherless_launcher PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  endif()
+
+  if(TARGET tetherless)
+    add_dependencies(tetherless_launcher tetherless)
+  endif()
 endif()
 
 # Unit tests (GoogleTest + CTest)
@@ -107,6 +140,9 @@ if(TETHERLESS_BUILD_TESTS)
     tests/unit/rtti_resolver_test.cpp
     tests/unit/save_isolation_test.cpp
     tests/unit/steam_transport_test.cpp
+    tests/unit/singleton_resolver_test.cpp
+    tests/unit/session_coordinator_test.cpp
+    tests/unit/steam_exports_test.cpp
   )
 
   target_link_libraries(tetherless_tests PRIVATE

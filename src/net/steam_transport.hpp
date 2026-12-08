@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -62,9 +63,12 @@ public:
         int steam_channel,
         uint64_t& out_sender_steam_id,
         std::vector<uint8_t>& out_bytes) = 0;
+
+    virtual bool accept_p2p_session(uint64_t /*peer_steam_id*/) { return true; }
+    virtual void close_p2p_session(uint64_t /*peer_steam_id*/) {}
 };
 
-// Derives a non-plaintext 64-bit keyed token for Steam lobby password matching.
+// Derives a non-plaintext 64-bit domain-separated FNV-1a lookup token for Steam lobby password matching.
 [[nodiscard]] std::string derive_lobby_password_token(std::string_view password);
 
 // High-level Tetherless Steam lobby & P2P transport layer.
@@ -75,6 +79,11 @@ public:
 
     SteamSessionTransport(ISteamBackend& backend, PeerManager& peers) noexcept
         : backend_(backend), peers_(peers) {}
+
+    SteamSessionTransport(const SteamSessionTransport&) = delete;
+    SteamSessionTransport& operator=(const SteamSessionTransport&) = delete;
+    SteamSessionTransport(SteamSessionTransport&&) = delete;
+    SteamSessionTransport& operator=(SteamSessionTransport&&) = delete;
 
     void set_vanilla_relay_callback(VanillaRelayCallback cb);
 
@@ -110,13 +119,15 @@ public:
     [[nodiscard]] uint64_t active_lobby_id() const;
 
 private:
+    void reset_active_session_locked();
+
     ISteamBackend& backend_;
     PeerManager& peers_;
     mutable std::mutex lifecycle_mutex_{};
     mutable std::mutex mutex_{};
     SessionState state_{SessionState::idle};
     uint64_t active_lobby_id_{0};
-    uint32_t next_sequence_{1};
+    std::atomic<uint32_t> next_sequence_{1};
     VanillaRelayCallback vanilla_relay_cb_{};
 };
 

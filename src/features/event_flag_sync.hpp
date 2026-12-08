@@ -74,6 +74,7 @@ public:
 
     // Guest side: accept incoming snapshot chunk; sets ack_to_send only for non-stale chunks
     [[nodiscard]] core::Result<InboundChunkResult> on_inbound_chunk(const net::SnapshotChunk& chunk);
+    void reset_inbound();
 
 private:
     struct PendingChunk {

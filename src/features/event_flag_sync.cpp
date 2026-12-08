@@ -133,4 +133,9 @@ core::Result<InboundChunkResult> EventFlagSyncEngine::on_inbound_chunk(const net
     return core::Result<InboundChunkResult>::ok(std::move(out));
 }
 
+void EventFlagSyncEngine::reset_inbound() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    reassembler_.reset();
+}
+
 }  // namespace tetherless::features

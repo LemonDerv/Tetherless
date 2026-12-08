@@ -39,6 +39,7 @@ public:
 
     [[nodiscard]] std::shared_ptr<SafetyHookInline> find_inline(std::string_view name) const;
     [[nodiscard]] std::shared_ptr<SafetyHookMid> find_mid(std::string_view name) const;
+    void disable_all();
     void remove_all();
     [[nodiscard]] std::size_t count() const;
 

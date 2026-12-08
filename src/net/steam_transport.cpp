@@ -42,6 +42,24 @@ void SteamSessionTransport::set_vanilla_relay_callback(VanillaRelayCallback cb) 
     vanilla_relay_cb_ = std::move(cb);
 }
 
+void SteamSessionTransport::reset_active_session_locked() {
+    uint64_t old_lobby{0};
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        old_lobby = active_lobby_id_;
+        active_lobby_id_ = 0;
+        state_ = SessionState::idle;
+    }
+    if (old_lobby != 0) {
+        backend_.leave_lobby(old_lobby);
+    }
+    const auto existing = peers_.snapshot_peers();
+    for (const auto& p : existing) {
+        backend_.close_p2p_session(p.steam_id);
+        peers_.remove_peer(p.steam_id);
+    }
+}
+
 core::Result<uint64_t> SteamSessionTransport::host_session(
     std::string_view password,
     uint32_t max_members) {
@@ -56,21 +74,7 @@ core::Result<uint64_t> SteamSessionTransport::host_session(
         return core::Result<uint64_t>::err("max_members must be between 2 and 16");
     }
 
-    {
-        uint64_t old_lobby{0};
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            old_lobby = active_lobby_id_;
-            active_lobby_id_ = 0;
-            state_ = SessionState::idle;
-        }
-        if (old_lobby != 0) {
-            backend_.leave_lobby(old_lobby);
-        }
-        for (const auto& p : peers_.snapshot_peers()) {
-            peers_.remove_peer(p.steam_id);
-        }
-    }
+    reset_active_session_locked();
 
     auto created = backend_.create_lobby(max_members);
     if (!created) {
@@ -105,21 +109,7 @@ core::Result<uint64_t> SteamSessionTransport::join_session_by_password(std::stri
         return core::Result<uint64_t>::err("Co-op password cannot be empty");
     }
 
-    {
-        uint64_t old_lobby{0};
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            old_lobby = active_lobby_id_;
-            active_lobby_id_ = 0;
-            state_ = SessionState::idle;
-        }
-        if (old_lobby != 0) {
-            backend_.leave_lobby(old_lobby);
-        }
-        for (const auto& p : peers_.snapshot_peers()) {
-            peers_.remove_peer(p.steam_id);
-        }
-    }
+    reset_active_session_locked();
 
     const std::string token = derive_lobby_password_token(password);
     auto found = backend_.find_matching_lobbies(token);
@@ -130,9 +120,15 @@ core::Result<uint64_t> SteamSessionTransport::join_session_by_password(std::stri
         return core::Result<uint64_t>::err("No matching Tetherless session found for that password");
     }
 
-    const uint64_t target_lobby = found.value().front();
-    if (!backend_.join_lobby(target_lobby)) {
-        return core::Result<uint64_t>::err("Failed to join Steam lobby");
+    uint64_t target_lobby{0};
+    for (uint64_t candidate : found.value()) {
+        if (candidate != 0 && backend_.join_lobby(candidate)) {
+            target_lobby = candidate;
+            break;
+        }
+    }
+    if (target_lobby == 0) {
+        return core::Result<uint64_t>::err("Failed to join any matching Steam lobby");
     }
 
     {
@@ -143,6 +139,7 @@ core::Result<uint64_t> SteamSessionTransport::join_session_by_password(std::stri
     const uint64_t local_id = backend_.local_steam_id();
     for (const auto& m : backend_.list_lobby_members(target_lobby)) {
         if (m.steam_id != 0 && m.steam_id != local_id) {
+            (void)backend_.accept_p2p_session(m.steam_id);
             peers_.upsert_peer(PeerInfo{
                 m.steam_id, m.is_owner ? PeerRole::host : PeerRole::wanderer, m.display_name, true, false});
         }
@@ -152,20 +149,7 @@ core::Result<uint64_t> SteamSessionTransport::join_session_by_password(std::stri
 
 void SteamSessionTransport::leave_session() {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-    uint64_t old_lobby{0};
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        old_lobby = active_lobby_id_;
-        active_lobby_id_ = 0;
-        state_ = SessionState::idle;
-    }
-    if (old_lobby != 0) {
-        backend_.leave_lobby(old_lobby);
-    }
-    const auto existing = peers_.snapshot_peers();
-    for (const auto& p : existing) {
-        peers_.remove_peer(p.steam_id);
-    }
+    reset_active_session_locked();
 }
 
 void SteamSessionTransport::sync_lobby_peers() {
@@ -191,8 +175,11 @@ void SteamSessionTransport::sync_lobby_peers() {
         info.role = m.is_owner ? PeerRole::host : PeerRole::wanderer;
         info.display_name = m.display_name;
         info.connected = true;
-        if (const auto existing = peers_.find_peer(m.steam_id)) {
+        const auto existing = peers_.find_peer(m.steam_id);
+        if (existing) {
             info.in_world = existing->in_world;
+        } else {
+            (void)backend_.accept_p2p_session(m.steam_id);
         }
         peers_.upsert_peer(std::move(info));
     }
@@ -200,6 +187,7 @@ void SteamSessionTransport::sync_lobby_peers() {
     // Prune peers who left the Steam lobby
     for (const auto& prev : peers_.snapshot_peers()) {
         if (!active_remote_ids.contains(prev.steam_id)) {
+            backend_.close_p2p_session(prev.steam_id);
             peers_.remove_peer(prev.steam_id);
         }
     }
@@ -218,11 +206,7 @@ core::Result<bool> SteamSessionTransport::send_packet(
         return core::Result<bool>::err("Invalid peer_steam_id");
     }
 
-    uint32_t seq{0};
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        seq = next_sequence_++;
-    }
+    const uint32_t seq = next_sequence_.fetch_add(1, std::memory_order_relaxed);
 
     const uint8_t flags = reliable ? static_cast<uint8_t>(PacketFlags::reliable) : 0U;
     auto wire = encode_packet(channel, packet_id, seq, flags, payload);
@@ -262,24 +246,27 @@ std::size_t SteamSessionTransport::poll_inbound(std::size_t max_packets_per_tick
         relay_cb = vanilla_relay_cb_;
     }
 
-    // Poll control channel first so high-rate game relay traffic never starves sync/ACK packets.
+    // Poll control channel first, capping unknown-sender drops per channel so channel 1
+    // spoof floods cannot starve channel 2 (vanilla game relay).
     constexpr std::array<int, 2> channels = {steam_channel_control, steam_channel_game};
     std::size_t processed{0};
     std::vector<uint8_t> raw_buf;
 
     for (int ch : channels) {
-        while (processed < max_packets_per_tick) {
+        std::size_t channel_reads{0};
+        while (processed < max_packets_per_tick && channel_reads < max_packets_per_tick) {
             uint64_t sender_id{0};
             raw_buf.clear();
             if (!backend_.read_p2p_packet(ch, sender_id, raw_buf)) {
                 break;
             }
-            ++processed;
+            ++channel_reads;
 
             // Ignore packets from unknown peers not in our current session
             if (!peers_.find_peer(sender_id).has_value()) {
                 continue;
             }
+            ++processed;
 
             auto decoded = decode_packet(raw_buf);
             if (!decoded) {

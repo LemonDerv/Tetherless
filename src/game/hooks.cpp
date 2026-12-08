@@ -81,6 +81,33 @@ std::shared_ptr<SafetyHookMid> HookManager::find_mid(std::string_view name) cons
     return (it != mid_hooks_.end()) ? it->second : nullptr;
 }
 
+void HookManager::disable_all() {
+    std::vector<std::shared_ptr<SafetyHookMid>> mids;
+    std::vector<std::shared_ptr<SafetyHookInline>> inlines;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        mids.reserve(mid_hooks_.size());
+        for (const auto& [_, h] : mid_hooks_) {
+            if (h) {
+                mids.push_back(h);
+            }
+        }
+        inlines.reserve(inline_hooks_.size());
+        for (const auto& [_, h] : inline_hooks_) {
+            if (h) {
+                inlines.push_back(h);
+            }
+        }
+    }
+    // Disable hooks outside mutex_ while preserving trampoline/stub memory for in-flight detours.
+    for (const auto& h : mids) {
+        (void)h->disable();
+    }
+    for (const auto& h : inlines) {
+        (void)h->disable();
+    }
+}
+
 void HookManager::remove_all() {
     std::unordered_map<std::string, std::shared_ptr<SafetyHookMid>> old_mid;
     std::unordered_map<std::string, std::shared_ptr<SafetyHookInline>> old_inline;
