@@ -4,6 +4,7 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <optional>
 
 #include "game/scanner.hpp"
 #include "game/singleton_resolver.hpp"
@@ -11,6 +12,22 @@
 namespace tetherless::game {
 
 namespace {
+
+std::optional<uintptr_t> checked_add_va(uintptr_t base, uint64_t offset) noexcept {
+    if (offset > static_cast<uint64_t>(std::numeric_limits<uintptr_t>::max()) ||
+        base > std::numeric_limits<uintptr_t>::max() - static_cast<uintptr_t>(offset)) {
+        return std::nullopt;
+    }
+    return base + static_cast<uintptr_t>(offset);
+}
+
+std::optional<uint32_t> checked_add_rva(uint32_t base_rva, std::size_t offset) noexcept {
+    if (offset > static_cast<std::size_t>(std::numeric_limits<uint32_t>::max()) ||
+        base_rva > std::numeric_limits<uint32_t>::max() - static_cast<uint32_t>(offset)) {
+        return std::nullopt;
+    }
+    return base_rva + static_cast<uint32_t>(offset);
+}
 
 int32_t read_i32_le(std::span<const uint8_t> bytes, std::size_t off) noexcept {
     int32_t v = 0;
@@ -37,7 +54,7 @@ std::optional<uintptr_t> decode_rel32_call(
     if (next_rel < 0 || static_cast<uint64_t>(next_rel) >= text_bytes.size()) {
         return std::nullopt;
     }
-    return text_base_va + static_cast<uintptr_t>(next_rel);
+    return checked_add_va(text_base_va, static_cast<uint64_t>(next_rel));
 }
 
 struct PdataRange {
@@ -143,10 +160,12 @@ void resolve_steam_relay_functions(
     auto send_pat = parse_aob_pattern("C7 44 24 20 00 00 00 00 4C 8B 11 41 FF 12");
     if (send_pat) {
         if (const auto hit = find_pattern_offset(send_slice, send_pat.value())) {
-            const uint32_t hit_rva =
-                text_sec.virtual_address + static_cast<uint32_t>(send_search_start + *hit);
-            if (auto fn = find_pdata_range(pe, hit_rva)) {
-                out.steam_conn_mgr_send_p2p_va = pe.image_base + fn->begin_rva;
+            if (const auto hit_rva = checked_add_rva(text_sec.virtual_address, send_search_start + *hit)) {
+                if (const auto fn = find_pdata_range(pe, *hit_rva)) {
+                    if (const auto va = checked_add_va(pe.image_base, fn->begin_rva)) {
+                        out.steam_conn_mgr_send_p2p_va = *va;
+                    }
+                }
             }
         }
     }
@@ -236,9 +255,19 @@ uintptr_t resolve_pdata_fn_by_pattern(
     if (!hit) {
         return 0;
     }
-    const uint32_t rva = text_sec.virtual_address + static_cast<uint32_t>(region_start + *hit);
-    const auto fn = find_pdata_range(pe, rva);
-    return fn ? (pe.image_base + fn->begin_rva) : 0;
+    if (*hit > std::numeric_limits<std::size_t>::max() - region_start) {
+        return 0;
+    }
+    const auto rva = checked_add_rva(text_sec.virtual_address, region_start + *hit);
+    if (!rva) {
+        return 0;
+    }
+    const auto fn = find_pdata_range(pe, *rva);
+    if (!fn) {
+        return 0;
+    }
+    const auto va = checked_add_va(pe.image_base, fn->begin_rva);
+    return va.value_or(0);
 }
 
 void resolve_session_manager_functions(
@@ -264,9 +293,11 @@ void resolve_session_manager_functions(
     out.session_mgr_global_va = find_session_manager_global_va(pe, text_sec, text_bytes, ctor_rva);
 
     const std::size_t ctor_rel = static_cast<std::size_t>(ctor_rva - text_sec.virtual_address);
+    constexpr std::size_t pre_ctor_margin = 0x4000;
+    constexpr std::size_t post_ctor_window = 0x15000;
     const std::size_t region_start = std::min(
-        (ctor_rel > 0x1000) ? (ctor_rel - 0x1000) : 0, text_bytes.size());
-    const std::size_t region_end = std::min(text_bytes.size(), region_start + 0x12000);
+        (ctor_rel > pre_ctor_margin) ? (ctor_rel - pre_ctor_margin) : 0, text_bytes.size());
+    const std::size_t region_end = std::min(text_bytes.size(), region_start + post_ctor_window);
     const auto region = text_bytes.subspan(region_start, region_end - region_start);
 
     out.session_mgr_create_va = resolve_pdata_fn_by_pattern(
@@ -281,6 +312,50 @@ void resolve_session_manager_functions(
     out.session_mgr_update_va = resolve_pdata_fn_by_pattern(
         pe, text_sec, region, region_start,
         "48 83 C1 48 41 B8 CE 00 00 00 E8 ?? ?? ?? ?? 48 8D 3D ?? ?? ?? ?? 41 39 76 24");
+
+    // Offline SteamSocketManager bring-up: enables CSSessionManager+0x48+0x20 and constructs
+    // *(CSSessionManager->p60 + 0x708) locally without EAC or official matchmaking servers.
+    out.session_sockets_set_enabled_va = resolve_pdata_fn_by_pattern(
+        pe, text_sec, region, region_start,
+        "40 53 48 83 EC 20 0F B6 D9 48 8B 0D ?? ?? ?? ?? 48 85 C9 74 0C 48 83 C1 60 0F B6 D3 E8");
+
+    const auto text_base_va = checked_add_va(pe.image_base, text_sec.virtual_address);
+    const auto region_start_va = text_base_va ? checked_add_va(*text_base_va, region_start) : std::nullopt;
+    const auto region_end_va = text_base_va ? checked_add_va(*text_base_va, region_end) : std::nullopt;
+    if (text_base_va && region_start_va && region_end_va) {
+        auto init_pat = parse_aob_pattern(
+            "48 83 EC 28 8B D1 48 8B 0D ?? ?? ?? ?? 48 85 C9 74 1B "
+            "48 83 3D ?? ?? ?? ?? 00 74 11 E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? B0 01 48 83 C4 28 C3");
+        if (init_pat) {
+            std::size_t search_pos = 0;
+            while (search_pos < text_bytes.size()) {
+                const auto rel_hit = find_pattern_offset(text_bytes.subspan(search_pos), init_pat.value());
+                if (!rel_hit) {
+                    break;
+                }
+                const std::size_t hit = search_pos + *rel_hit;
+                // Verify the second call target (+33) resolves to InitAllSessionSockets inside the
+                // CSSessionManagerImp code region.
+                const auto init_all_va = decode_rel32_call(text_bytes, *text_base_va, hit + 33);
+                if (init_all_va && *init_all_va >= *region_start_va && *init_all_va < *region_end_va) {
+                    if (const auto init_rva = checked_add_rva(text_sec.virtual_address, hit)) {
+                        if (const auto fn = find_pdata_range(pe, *init_rva)) {
+                            if (const auto va = checked_add_va(pe.image_base, fn->begin_rva)) {
+                                out.session_sockets_init_va = *va;
+                                break;
+                            }
+                        }
+                    }
+                }
+                search_pos = hit + 1;
+            }
+        }
+    }
+
+    out.session_set_on_be_join_va = resolve_pdata_fn_by_pattern(
+        pe, text_sec, text_bytes, 0,
+        "48 8B DA 8B 4A 18 E8 ?? ?? ?? ?? 0F B6 4B 1C E8 ?? ?? ?? ?? "
+        "0F B6 4B 1D E8 ?? ?? ?? ?? 8B 03 F2 0F 10 43 04");
 }
 
 }  // namespace

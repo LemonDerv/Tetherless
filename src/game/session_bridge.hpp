@@ -67,6 +67,7 @@ public:
         uintptr_t module_base,
         const core::ModConfig& config);
 
+    // Must be called exclusively from the single background mod worker thread.
     void tick();
 
     // Disables hooks, drains in-flight detours, and tears down session state.
@@ -95,9 +96,14 @@ private:
     void flush_outbound_flag_deltas();
     void poll_session_hotkeys();
     void capture_flag_snapshot_on_main_thread();
-    void enqueue_world_host_session();
-    void enqueue_world_join_session(uint64_t host_steam_id);
+    bool ensure_offline_socket_manager(void* session_mgr);
+    void log_world_session_result(
+        std::string_view op_label, bool ok, void* session_mgr, std::size_t handle_offset);
+    void reset_session_buffers();
+    void enqueue_world_host_session(uint64_t generation, uint32_t attempts_remaining = 15);
+    void enqueue_world_join_session(uint64_t host_steam_id, uint64_t generation, uint32_t attempts_remaining = 15);
     void enqueue_world_leave_session();
+    void log_relay_milestones();
 
     core::Logger& logger_;
     net::PeerManager& peers_;
@@ -118,7 +124,13 @@ private:
     std::string coop_password_{};
     std::atomic<bool> initialized_{false};
     std::atomic<bool> pending_world_join_{false};
+    std::atomic<uint64_t> world_session_generation_{0};
     std::atomic<bool> hooks_safely_removed_{true};
+    // Worker-thread-only relay milestone trackers (relative to per-session baseline)
+    uint64_t relay_outbound_baseline_{0};
+    uint64_t relay_inbound_baseline_{0};
+    uint64_t next_outbound_relay_log_{1};
+    uint64_t next_inbound_relay_log_{1};
     ResolvedGameTargets targets_{};
     SingletonRegistry singletons_{};
     std::array<bool, SingletonRegistry::slot_count> logged_singletons_{};

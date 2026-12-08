@@ -28,6 +28,11 @@ struct ResolvedGameFunctions {
     uintptr_t session_mgr_join_va{0};
     uintptr_t session_mgr_leave_va{0};
 
+    // Offline SteamSocketManager bring-up & Guest OnBeJoin setup (EAC-free local P2P)
+    uintptr_t session_sockets_set_enabled_va{0};
+    uintptr_t session_sockets_init_va{0};
+    uintptr_t session_set_on_be_join_va{0};
+
     [[nodiscard]] bool has_steam_relay_targets() const noexcept {
         return steam_conn_mgr_poll_p2p_va != 0 &&
                steam_conn_mgr_send_p2p_va != 0 &&
@@ -44,6 +49,11 @@ struct ResolvedGameFunctions {
                session_mgr_create_va != 0 &&
                session_mgr_join_va != 0 &&
                session_mgr_leave_va != 0;
+    }
+
+    [[nodiscard]] bool has_offline_socket_init_targets() const noexcept {
+        return session_sockets_set_enabled_va != 0 &&
+               session_sockets_init_va != 0;
     }
 };
 

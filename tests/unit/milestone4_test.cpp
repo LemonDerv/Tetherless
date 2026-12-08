@@ -121,6 +121,32 @@ TEST(MainThreadActionQueueTest, DrainsPriorityFirstAndAllowsReentrantEnqueue) {
     EXPECT_EQ(order, (std::vector<int>{0, 1, 2, 3}));
 }
 
+TEST(MainThreadActionQueueTest, ReentrantPriorityRetryDefersStrictlyToNextFrame) {
+    game::MainThreadActionQueue q(4, 4);
+    int frame_runs = 0;
+
+    std::function<void(int)> schedule_retry = [&](int remaining) {
+        ASSERT_TRUE(q.enqueue_priority([&, remaining](void*) {
+            ++frame_runs;
+            if (remaining > 0) {
+                schedule_retry(remaining - 1);
+            }
+        }));
+    };
+
+    schedule_retry(2);
+    int dummy_mgr = 1;
+    // Each drain_and_execute snapshots its batch first, so a re-queued priority retry
+    // MUST NOT run again in the same frame even when max_per_frame is large (32).
+    EXPECT_EQ(q.drain_and_execute(&dummy_mgr, 32), 1U);
+    EXPECT_EQ(frame_runs, 1);
+    EXPECT_EQ(q.drain_and_execute(&dummy_mgr, 32), 1U);
+    EXPECT_EQ(frame_runs, 2);
+    EXPECT_EQ(q.drain_and_execute(&dummy_mgr, 32), 1U);
+    EXPECT_EQ(frame_runs, 3);
+    EXPECT_EQ(q.pending_count(), 0U);
+}
+
 TEST(GameFunctionsTest, ResolvesAllLiveEldenRingMilestone4TargetsWhenInstalled) {
     const std::filesystem::path game_path =
         R"(C:\Program Files (x86)\Steam\steamapps\common\ELDEN RING\Game\eldenring.exe)";
@@ -147,6 +173,7 @@ TEST(GameFunctionsTest, ResolvesAllLiveEldenRingMilestone4TargetsWhenInstalled) 
     EXPECT_TRUE(fns.has_steam_relay_targets());
     EXPECT_TRUE(fns.has_event_flag_targets());
     EXPECT_TRUE(fns.has_session_lifecycle_targets());
+    EXPECT_TRUE(fns.has_offline_socket_init_targets());
     EXPECT_NE(fns.session_mgr_global_va, 0U);
     EXPECT_NE(fns.steam_conn_mgr_send_p2p_va, 0U);
     EXPECT_NE(fns.steam_conn_mgr_poll_p2p_va, 0U);
@@ -158,6 +185,9 @@ TEST(GameFunctionsTest, ResolvesAllLiveEldenRingMilestone4TargetsWhenInstalled) 
     EXPECT_NE(fns.session_mgr_create_va, 0U);
     EXPECT_NE(fns.session_mgr_join_va, 0U);
     EXPECT_NE(fns.session_mgr_leave_va, 0U);
+    EXPECT_NE(fns.session_sockets_set_enabled_va, 0U);
+    EXPECT_NE(fns.session_sockets_init_va, 0U);
+    EXPECT_NE(fns.session_set_on_be_join_va, 0U);
 }
 
 }  // namespace

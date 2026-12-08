@@ -11,8 +11,11 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <type_traits>
 
 #include "features/event_flag_memory.hpp"
 
@@ -33,6 +36,27 @@ struct SteamIdSpan {
     const uint64_t* end{nullptr};
 };
 
+struct OnBeJoinInfo {
+    uint32_t map_id{0xFFFFFFFFU};
+    float pos_x{0.0F};
+    float pos_y{0.0F};
+    float pos_z{0.0F};
+    float angle_y{0.0F};
+    int32_t multiplay_role{-1};
+    uint32_t on_be_join_type{0xFFFFFFFFU};  // Default valid join type (>= 0xFFFFFFE4) matching 0x140A242F8
+    uint8_t flag_1c{0};
+    uint8_t flag_1d{0};
+    uint8_t flag_1e{0};
+    uint8_t pad_1f{0};
+};
+static_assert(sizeof(OnBeJoinInfo) == 0x20, "OnBeJoinInfo must be 0x20 bytes");
+static_assert(std::is_trivially_copyable_v<OnBeJoinInfo>, "OnBeJoinInfo must be trivially copyable");
+static_assert(offsetof(OnBeJoinInfo, multiplay_role) == 0x14);
+static_assert(offsetof(OnBeJoinInfo, on_be_join_type) == 0x18);
+static_assert(offsetof(OnBeJoinInfo, flag_1c) == 0x1C);
+static_assert(offsetof(OnBeJoinInfo, flag_1d) == 0x1D);
+static_assert(offsetof(OnBeJoinInfo, flag_1e) == 0x1E);
+
 using FindOrCreateConnFn = void*(__fastcall*)(void* conn_mgr, uint64_t steam_id, const void* buf, uint32_t len);
 using DeliverInboundFn = void(__fastcall*)(void* conn, const void* buf, uint32_t len);
 using CreateSessionFn = bool(__fastcall*)(
@@ -41,6 +65,9 @@ using JoinSessionFn = bool(__fastcall*)(
     void* session_mgr, uint8_t on_be_join_type, const SteamIdSpan* steam_id_span,
     uint32_t max_players, const CreateSessionOpts* opts);
 using LeaveSessionFn = void(__fastcall*)(void* session_mgr);
+using SetSessionSocketsEnabledFn = void(__fastcall*)(uint8_t enabled);
+using InitSessionSocketsFn = bool(__fastcall*)(uint32_t env_index);
+using SetOnBeJoinInfoFn = void(__fastcall*)(void* unused_null, const OnBeJoinInfo* info);
 
 // Verified SteamConnectionManager & CSSessionManagerImp field offsets
 constexpr std::size_t offset_conn_mgr_list_begin = 0xB8;
@@ -52,6 +79,7 @@ constexpr std::size_t offset_session_mgr_state = 0x08;
 constexpr std::size_t offset_session_mgr_status = 0x0C;
 constexpr std::size_t offset_session_mgr_create_handle = 0x24;
 constexpr std::size_t offset_session_mgr_join_handle = 0x28;
+constexpr std::size_t offset_session_mgr_net_state = 0x58;
 constexpr std::size_t offset_session_mgr_net_imp = 0x60;
 constexpr std::size_t offset_net_imp_socket_mgr = 0x708;
 
@@ -207,6 +235,7 @@ void* find_steam_connection_by_id(void* conn_mgr, uint64_t steam_id) noexcept {
 }
 
 template <typename T>
+    requires std::is_trivially_copyable_v<T>
 T read_field_safe(const void* base, std::size_t offset) noexcept {
     T val{};
     if (base != nullptr) {
@@ -494,7 +523,10 @@ void SessionBridge::install_milestone4_hooks() {
                              format_hex(fns.session_mgr_update_va) +
                              " (create=" + format_hex(fns.session_mgr_create_va) +
                              ", join=" + format_hex(fns.session_mgr_join_va) +
-                             ", leave=" + format_hex(fns.session_mgr_leave_va) + ")");
+                             ", leave=" + format_hex(fns.session_mgr_leave_va) +
+                             ", sock_enable=" + format_hex(fns.session_sockets_set_enabled_va) +
+                             ", sock_init=" + format_hex(fns.session_sockets_init_va) +
+                             ", on_be_join=" + format_hex(fns.session_set_on_be_join_va) + ")");
         }
     } else {
         logger_.warning("WorldSession", "CSSessionManagerImp lifecycle targets incomplete");
@@ -575,7 +607,8 @@ void SessionBridge::wire_coordinator_callbacks() {
                     const auto peer = peers_.find_peer(peer_id);
                     if (peer && peer->role == net::PeerRole::host &&
                         pending_world_join_.exchange(false, std::memory_order_acq_rel)) {
-                        enqueue_world_join_session(peer_id);
+                        const uint64_t gen = world_session_generation_.load(std::memory_order_acquire);
+                        enqueue_world_join_session(peer_id, gen);
                     }
                 }
             } else {
@@ -640,67 +673,198 @@ void SessionBridge::flush_outbound_flag_deltas() {
     }
 }
 
-void SessionBridge::enqueue_world_host_session() {
+bool SessionBridge::ensure_offline_socket_manager(void* session_mgr) {
+    if (session_mgr == nullptr) {
+        return false;
+    }
+    const void* net_imp = read_field_safe<void*>(session_mgr, offset_session_mgr_net_imp);
+    if (net_imp == nullptr) {
+        logger_.warning("WorldSession", "CSSessionManagerImp->p60 (SessionManagerSteam) is null");
+        return false;
+    }
+    uintptr_t sock_mgr = read_field_safe<uintptr_t>(net_imp, offset_net_imp_socket_mgr);
+    if (sock_mgr != 0) {
+        return true;
+    }
+    const auto& fns = targets_.functions;
+    if (!fns.has_offline_socket_init_targets()) {
+        logger_.warning("WorldSession", "Offline SteamSocketManager init targets unresolved");
+        return false;
+    }
+
+    const auto set_enabled = reinterpret_cast<SetSessionSocketsEnabledFn>(fns.session_sockets_set_enabled_va);
+    const auto init_sockets = reinterpret_cast<InitSessionSocketsFn>(fns.session_sockets_init_va);
+    set_enabled(1U);
+    const bool init_ok = init_sockets(0U);
+
+    sock_mgr = read_field_safe<uintptr_t>(net_imp, offset_net_imp_socket_mgr);
+    const uint32_t net_state = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_net_state);
+    logger_.info("WorldSession",
+                 std::string("Initialized offline SteamSocketManager (init_ok=") +
+                     (init_ok ? "true" : "false") + ", socket_mgr=" + format_hex(sock_mgr) +
+                     ", net_state=" + std::to_string(net_state) + ")");
+    return sock_mgr != 0;
+}
+
+void SessionBridge::log_world_session_result(
+    std::string_view op_label, bool ok, void* session_mgr, std::size_t handle_offset) {
+    const uint32_t state = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_state);
+    const uint32_t status = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_status);
+    const uint32_t net_state = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_net_state);
+    const uint32_t handle = read_field_safe<uint32_t>(session_mgr, handle_offset);
+    const void* net_imp = read_field_safe<void*>(session_mgr, offset_session_mgr_net_imp);
+    const uintptr_t sock_mgr = net_imp != nullptr
+                                   ? read_field_safe<uintptr_t>(net_imp, offset_net_imp_socket_mgr)
+                                   : 0;
+    logger_.info("WorldSession",
+                 std::string(op_label) + " -> " + (ok ? "OK" : "FALSE") +
+                     " (state=" + std::to_string(state) + ", status=" + std::to_string(status) +
+                     ", net_state=" + std::to_string(net_state) +
+                     ", handle=" + std::to_string(handle) +
+                     ", socket_mgr=" + format_hex(sock_mgr) + ")");
+}
+
+void SessionBridge::reset_session_buffers() {
+    coordinator_.reset();
+    vanilla_relay_.clear();
+    const auto st = vanilla_relay_.stats();
+    relay_outbound_baseline_ = st.outbound_relayed;
+    relay_inbound_baseline_ = st.inbound_delivered;
+    next_outbound_relay_log_ = 1;
+    next_inbound_relay_log_ = 1;
+    std::lock_guard<std::mutex> lock(outbound_deltas_mutex_);
+    outbound_flag_deltas_.clear();
+}
+
+void SessionBridge::enqueue_world_host_session(uint64_t generation, uint32_t attempts_remaining) {
     if (targets_.functions.session_mgr_create_va == 0) {
         logger_.warning("WorldSession", "Cannot trigger CreateSession: target unresolved");
         return;
     }
     const auto create_fn = reinterpret_cast<CreateSessionFn>(targets_.functions.session_mgr_create_va);
-    const bool queued = main_thread_queue_.enqueue_priority([this, create_fn](void* session_mgr) {
-        if (session_mgr == nullptr) {
-            return;
-        }
-        const CreateSessionOpts opts{};
-        const bool ok = create_fn(session_mgr, 0, default_world_max_players, &opts);
-        const uint32_t state = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_state);
-        const uint32_t status = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_status);
-        const uint32_t room_handle = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_create_handle);
-        const void* net_imp = read_field_safe<void*>(session_mgr, offset_session_mgr_net_imp);
-        const uintptr_t sock_mgr = net_imp != nullptr
-                                       ? read_field_safe<uintptr_t>(net_imp, offset_net_imp_socket_mgr)
-                                       : 0;
-        logger_.info("WorldSession",
-                     std::string("CSSessionManagerImp::CreateSession -> ") + (ok ? "OK" : "FALSE") +
-                         " (state=" + std::to_string(state) + ", status=" + std::to_string(status) +
-                         ", room_handle=" + std::to_string(room_handle) +
-                         ", socket_mgr=" + format_hex(sock_mgr) + ")");
-    });
+    const bool queued = main_thread_queue_.enqueue_priority(
+        [this, create_fn, generation, attempts_remaining](void* session_mgr) {
+            auto still_current = [&]() noexcept {
+                return session_mgr != nullptr &&
+                       g_detours_enabled.load(std::memory_order_acquire) &&
+                       world_session_generation_.load(std::memory_order_acquire) == generation;
+            };
+            if (!still_current()) {
+                return;
+            }
+            if (!ensure_offline_socket_manager(session_mgr)) {
+                logger_.error("WorldSession",
+                              "Aborting CreateSession: offline SteamSocketManager unavailable");
+                return;
+            }
+            if (!still_current()) {
+                return;
+            }
+            const uint32_t pre_net_state = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_net_state);
+            if (pre_net_state == 1U) {
+                if (attempts_remaining > 0U) {
+                    enqueue_world_host_session(generation, attempts_remaining - 1U);
+                } else {
+                    logger_.error("WorldSession",
+                                  "Aborting CreateSession: SteamSocketManager remained initializing (net_state=1)");
+                }
+                return;
+            }
+
+            const CreateSessionOpts opts{};
+            const bool ok = create_fn(session_mgr, 0, default_world_max_players, &opts);
+            log_world_session_result(
+                "CSSessionManagerImp::CreateSession", ok, session_mgr, offset_session_mgr_create_handle);
+        });
     if (!queued) {
         logger_.error("WorldSession", "Priority main-thread queue full; CreateSession could not be queued");
     }
 }
 
-void SessionBridge::enqueue_world_join_session(uint64_t host_steam_id) {
+void SessionBridge::enqueue_world_join_session(
+    uint64_t host_steam_id, uint64_t generation, uint32_t attempts_remaining) {
     if (targets_.functions.session_mgr_join_va == 0 || host_steam_id == 0) {
         logger_.warning("WorldSession", "Cannot trigger JoinSession: target or host SteamID missing");
         return;
     }
     const auto join_fn = reinterpret_cast<JoinSessionFn>(targets_.functions.session_mgr_join_va);
-    const bool queued = main_thread_queue_.enqueue_priority([this, join_fn, host_steam_id](void* session_mgr) {
-        if (session_mgr == nullptr) {
-            return;
-        }
-        const uint64_t host_id_buf = host_steam_id;
-        const SteamIdSpan span{&host_id_buf, &host_id_buf + 1};
-        const CreateSessionOpts opts{};
-        const bool ok = join_fn(session_mgr, 0, &span, default_world_max_players, &opts);
-        const uint32_t state = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_state);
-        const uint32_t status = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_status);
-        const uint32_t join_handle = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_join_handle);
-        const void* net_imp = read_field_safe<void*>(session_mgr, offset_session_mgr_net_imp);
-        const uintptr_t sock_mgr = net_imp != nullptr
-                                       ? read_field_safe<uintptr_t>(net_imp, offset_net_imp_socket_mgr)
-                                       : 0;
-        logger_.info("WorldSession",
-                     std::string("CSSessionManagerImp::JoinSession(host=") +
-                         std::to_string(host_steam_id) + ") -> " + (ok ? "OK" : "FALSE") +
-                         " (state=" + std::to_string(state) + ", status=" + std::to_string(status) +
-                         ", join_handle=" + std::to_string(join_handle) +
-                         ", socket_mgr=" + format_hex(sock_mgr) + ")");
-    });
+    const auto on_be_join_fn = targets_.functions.session_set_on_be_join_va != 0
+                                   ? reinterpret_cast<SetOnBeJoinInfoFn>(targets_.functions.session_set_on_be_join_va)
+                                   : nullptr;
+    const bool queued = main_thread_queue_.enqueue_priority(
+        [this, join_fn, on_be_join_fn, host_steam_id, generation, attempts_remaining](void* session_mgr) {
+            auto still_current = [&]() noexcept {
+                return session_mgr != nullptr &&
+                       g_detours_enabled.load(std::memory_order_acquire) &&
+                       world_session_generation_.load(std::memory_order_acquire) == generation;
+            };
+            if (!still_current()) {
+                return;
+            }
+            if (!ensure_offline_socket_manager(session_mgr)) {
+                logger_.error("WorldSession",
+                              "Aborting JoinSession: offline SteamSocketManager unavailable");
+                return;
+            }
+            if (!still_current()) {
+                return;
+            }
+            const uint32_t pre_net_state = read_field_safe<uint32_t>(session_mgr, offset_session_mgr_net_state);
+            if (pre_net_state == 1U) {
+                if (attempts_remaining > 0U) {
+                    enqueue_world_join_session(host_steam_id, generation, attempts_remaining - 1U);
+                } else {
+                    logger_.error("WorldSession",
+                                  "Aborting JoinSession: SteamSocketManager remained initializing (net_state=1)");
+                }
+                return;
+            }
+
+            if (on_be_join_fn != nullptr) {
+                const OnBeJoinInfo join_info{};
+                on_be_join_fn(nullptr, &join_info);
+            }
+            const uint64_t host_id_buf = host_steam_id;
+            const SteamIdSpan span{&host_id_buf, &host_id_buf + 1};
+            const CreateSessionOpts opts{};
+            const bool ok = join_fn(session_mgr, 0, &span, default_world_max_players, &opts);
+            log_world_session_result(
+                "CSSessionManagerImp::JoinSession(host=" + std::to_string(host_steam_id) + ")",
+                ok, session_mgr, offset_session_mgr_join_handle);
+        });
     if (!queued) {
         logger_.error("WorldSession", "Priority main-thread queue full; JoinSession could not be queued");
     }
+}
+
+void SessionBridge::log_relay_milestones() {
+    constexpr uint64_t max_milestone = 1000000000ULL;
+    const auto st = vanilla_relay_.stats();
+    const uint64_t session_out =
+        st.outbound_relayed >= relay_outbound_baseline_ ? (st.outbound_relayed - relay_outbound_baseline_) : 0;
+    const uint64_t session_in =
+        st.inbound_delivered >= relay_inbound_baseline_ ? (st.inbound_delivered - relay_inbound_baseline_) : 0;
+
+    const bool out_hit = next_outbound_relay_log_ <= max_milestone && session_out >= next_outbound_relay_log_;
+    const bool in_hit = next_inbound_relay_log_ <= max_milestone && session_in >= next_inbound_relay_log_;
+    if (!out_hit && !in_hit) {
+        return;
+    }
+
+    auto advance = [&](uint64_t current, uint64_t& next_threshold) noexcept {
+        while (next_threshold <= max_milestone && current >= next_threshold) {
+            next_threshold = (next_threshold >= max_milestone)
+                                 ? std::numeric_limits<uint64_t>::max()
+                                 : (next_threshold * 10ULL);
+        }
+    };
+    advance(session_out, next_outbound_relay_log_);
+    advance(session_in, next_inbound_relay_log_);
+
+    logger_.info("VanillaRelay",
+                 "Game packets relayed (outbound=" + std::to_string(session_out) +
+                     ", inbound_delivered=" + std::to_string(session_in) +
+                     ", dropped=" + std::to_string(st.inbound_dropped) + ")");
 }
 
 void SessionBridge::enqueue_world_leave_session() {
@@ -709,7 +873,7 @@ void SessionBridge::enqueue_world_leave_session() {
     }
     const auto leave_fn = reinterpret_cast<LeaveSessionFn>(targets_.functions.session_mgr_leave_va);
     const bool queued = main_thread_queue_.enqueue_priority([this, leave_fn](void* session_mgr) {
-        if (session_mgr == nullptr) {
+        if (session_mgr == nullptr || !g_detours_enabled.load(std::memory_order_acquire)) {
             return;
         }
         leave_fn(session_mgr);
@@ -743,15 +907,11 @@ void SessionBridge::poll_session_hotkeys() {
             pending_world_join_.store(false, std::memory_order_release);
             auto res = transport_.host_session(coop_password_);
             if (res) {
-                coordinator_.reset();
-                vanilla_relay_.clear();
-                {
-                    std::lock_guard<std::mutex> lock(outbound_deltas_mutex_);
-                    outbound_flag_deltas_.clear();
-                }
+                const uint64_t gen = world_session_generation_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+                reset_session_buffers();
                 snapshot_capture_requested_.store(true, std::memory_order_release);
                 logger_.info("Session", "Hosting Tetherless lobby " + std::to_string(res.value()));
-                enqueue_world_host_session();
+                enqueue_world_host_session(gen);
             } else {
                 logger_.error("Session", "Host failed: " + res.error());
             }
@@ -760,14 +920,11 @@ void SessionBridge::poll_session_hotkeys() {
                 logger_.warning("Session", "Set cooppassword in tetherless_settings.ini before joining (F10)");
                 continue;
             }
+            pending_world_join_.store(false, std::memory_order_release);
             auto res = transport_.join_session_by_password(coop_password_);
             if (res) {
-                coordinator_.reset();
-                vanilla_relay_.clear();
-                {
-                    std::lock_guard<std::mutex> lock(outbound_deltas_mutex_);
-                    outbound_flag_deltas_.clear();
-                }
+                const uint64_t gen = world_session_generation_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+                reset_session_buffers();
                 logger_.info("Session", "Joined Tetherless lobby " + std::to_string(res.value()));
                 uint64_t host_id = 0;
                 for (const auto& p : peers_.snapshot_connected_peers()) {
@@ -777,8 +934,7 @@ void SessionBridge::poll_session_hotkeys() {
                     }
                 }
                 if (host_id != 0) {
-                    pending_world_join_.store(false, std::memory_order_release);
-                    enqueue_world_join_session(host_id);
+                    enqueue_world_join_session(host_id, gen);
                 } else {
                     pending_world_join_.store(true, std::memory_order_release);
                     logger_.info("WorldSession", "Waiting for lobby host metadata before triggering JoinSession");
@@ -788,15 +944,11 @@ void SessionBridge::poll_session_hotkeys() {
             }
         } else if (i == 2) {  // F11: Leave session
             pending_world_join_.store(false, std::memory_order_release);
+            world_session_generation_.fetch_add(1U, std::memory_order_acq_rel);
             if (transport_.state() != net::SessionState::idle) {
                 enqueue_world_leave_session();
                 transport_.leave_session();
-                coordinator_.reset();
-                vanilla_relay_.clear();
-                {
-                    std::lock_guard<std::mutex> lock(outbound_deltas_mutex_);
-                    outbound_flag_deltas_.clear();
-                }
+                reset_session_buffers();
                 logger_.info("Session", "Left Tetherless lobby");
             }
         }
@@ -911,6 +1063,7 @@ void SessionBridge::tick() {
     poll_session_hotkeys();
     flush_outbound_flag_deltas();
     coordinator_.tick(features::SessionCoordinator::Clock::now(), 64);
+    log_relay_milestones();
 }
 
 bool SessionBridge::shutdown() noexcept {
@@ -923,6 +1076,7 @@ bool SessionBridge::shutdown() noexcept {
         g_active_bridge.store(nullptr, std::memory_order_release);
         g_active_save_ext.store(nullptr, std::memory_order_release);
         pending_world_join_.store(false, std::memory_order_release);
+        world_session_generation_.fetch_add(1U, std::memory_order_acq_rel);
         hooks_.disable_all();
 
         // Phase 2: Wait for all in-flight detours to exit before tearing down callbacks/trampolines.
