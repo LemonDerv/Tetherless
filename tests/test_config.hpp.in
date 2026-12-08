@@ -1,5 +1,0 @@
-#pragma once
-
-namespace tetherless::test_config {
-constexpr const char* workspace_root = R"(@TETHERLESS_WORKSPACE_ROOT@)";
-}  // namespace tetherless::test_config
