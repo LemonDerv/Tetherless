@@ -121,8 +121,8 @@ if(TETHERLESS_BUILD_LAUNCHER AND WIN32)
   endif()
 endif()
 
-# Unit tests (GoogleTest + CTest)
-if(TETHERLESS_BUILD_TESTS)
+# Unit tests (GoogleTest + CTest — built automatically when local tests/ directory is present)
+if(TETHERLESS_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_config.hpp.in")
   FetchContent_Declare(
     googletest
     URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.zip
