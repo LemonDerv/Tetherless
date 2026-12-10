@@ -32,6 +32,7 @@ struct ResolvedGameTargets {
     std::optional<ResolvedVTable> steam_socket_manager_vt{};
     std::optional<ResolvedVTable> steam_connection_manager_vt{};
     std::optional<ResolvedVTable> session_manager_vt{};
+    std::optional<ResolvedVTable> session_steam_vt{};
     std::optional<ResolvedVTable> event_flag_man_vt{};
     std::optional<ResolvedVTable> world_chr_man_vt{};
     std::optional<ResolvedVTable> regulation_manager_vt{};
@@ -87,6 +88,8 @@ private:
     static void __fastcall poll_p2p_detour(void* self, uint64_t time_val) noexcept;
     static void __fastcall set_event_flag_detour(void* self, uint32_t flag_id, uint32_t raw_state) noexcept;
     static void __fastcall session_update_detour(void* self, void* fd4_time) noexcept;
+    static void __fastcall leave_session_detour(void* self) noexcept;
+    static void __fastcall session_steam_fail_detour(void* self, uint64_t error_code) noexcept;
 
     void install_singleton_capture_hook(
         SingletonId id, const std::optional<ResolvedVTable>& vt, const PeImageView& pe);
@@ -97,6 +100,13 @@ private:
     void poll_session_hotkeys();
     void capture_flag_snapshot_on_main_thread();
     void observe_world_session_on_main_thread(const void* session_mgr) noexcept;
+    void record_world_diag_event(
+        uint8_t kind,
+        uint64_t code_or_rva,
+        uint64_t er_lobby_id,
+        uint32_t field_a,
+        uint32_t field_b,
+        uint32_t field_c) noexcept;
     void sync_world_session_state();
     bool ensure_offline_socket_manager(void* session_mgr);
     void log_world_session_result(
@@ -127,21 +137,41 @@ private:
     struct ObservedWorldSession {
         uint32_t state{0};
         uint32_t status{0};
+        uint32_t member_count{0};
         uint64_t er_lobby_id{0};
         uint64_t generation{0};
     };
 
+    struct WorldDiagEvent {
+        enum class Kind : uint8_t {
+            auto_leave_suppressed = 0,
+            engine_leave_allowed = 1,
+            session_steam_fail = 2,
+        };
+        Kind kind{Kind::session_steam_fail};
+        uint64_t code_or_rva{0};
+        uint64_t er_lobby_id{0};
+        uint32_t field_a{0};
+        uint32_t field_b{0};
+        uint32_t field_c{0};
+    };
+
     std::string coop_password_{};
+    uintptr_t module_base_{0};
     std::atomic<bool> initialized_{false};
     std::atomic<bool> pending_world_join_{false};
     std::atomic<uint64_t> world_session_generation_{0};
     std::atomic<uint64_t> active_host_generation_{0};
+    std::atomic<uint64_t> suppressed_auto_leave_count_{0};
     mutable std::mutex world_obs_mutex_{};
     ObservedWorldSession observed_world_{};
+    mutable std::mutex world_diag_mutex_{};
+    std::deque<WorldDiagEvent> world_diag_events_{};
     std::atomic<bool> hooks_safely_removed_{true};
     // Worker-thread-only world-session & relay milestone trackers
     uint32_t last_logged_world_state_{0};
     uint32_t last_logged_world_status_{0};
+    uint32_t last_logged_world_members_{0};
     uint64_t published_er_lobby_id_{0};
     uint64_t relay_outbound_baseline_{0};
     uint64_t relay_inbound_baseline_{0};
@@ -156,6 +186,8 @@ private:
     std::shared_ptr<SafetyHookInline> poll_p2p_hook_{};
     std::shared_ptr<SafetyHookInline> set_flag_hook_{};
     std::shared_ptr<SafetyHookInline> session_update_hook_{};
+    std::shared_ptr<SafetyHookInline> leave_session_hook_{};
+    std::shared_ptr<SafetyHookInline> session_steam_fail_hook_{};
     HookManager hooks_{};  // Declared last so hooks unpatch first during destruction
 };
 

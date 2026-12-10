@@ -5,6 +5,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <utility>
 
 #include "game/scanner.hpp"
 #include "game/singleton_resolver.hpp"
@@ -241,7 +242,7 @@ uintptr_t find_session_manager_global_va(
     return 0;
 }
 
-uintptr_t resolve_pdata_fn_by_pattern(
+std::optional<std::pair<uintptr_t, uintptr_t>> resolve_pdata_range_by_pattern(
     const PeImageView& pe,
     const PeSection& text_sec,
     std::span<const uint8_t> region,
@@ -249,25 +250,39 @@ uintptr_t resolve_pdata_fn_by_pattern(
     std::string_view pattern_str) {
     auto pat = parse_aob_pattern(pattern_str);
     if (!pat) {
-        return 0;
+        return std::nullopt;
     }
     const auto hit = find_pattern_offset(region, pat.value());
     if (!hit) {
-        return 0;
+        return std::nullopt;
     }
     if (*hit > std::numeric_limits<std::size_t>::max() - region_start) {
-        return 0;
+        return std::nullopt;
     }
     const auto rva = checked_add_rva(text_sec.virtual_address, region_start + *hit);
     if (!rva) {
-        return 0;
+        return std::nullopt;
     }
     const auto fn = find_pdata_range(pe, *rva);
     if (!fn) {
-        return 0;
+        return std::nullopt;
     }
-    const auto va = checked_add_va(pe.image_base, fn->begin_rva);
-    return va.value_or(0);
+    const auto begin_va = checked_add_va(pe.image_base, fn->begin_rva);
+    const auto end_va = checked_add_va(pe.image_base, fn->end_rva);
+    if (!begin_va || !end_va) {
+        return std::nullopt;
+    }
+    return std::make_pair(*begin_va, *end_va);
+}
+
+uintptr_t resolve_pdata_fn_by_pattern(
+    const PeImageView& pe,
+    const PeSection& text_sec,
+    std::span<const uint8_t> region,
+    std::size_t region_start,
+    std::string_view pattern_str) {
+    const auto range = resolve_pdata_range_by_pattern(pe, text_sec, region, region_start, pattern_str);
+    return range ? range->first : 0;
 }
 
 void resolve_session_manager_functions(
@@ -309,9 +324,12 @@ void resolve_session_manager_functions(
     out.session_mgr_leave_va = resolve_pdata_fn_by_pattern(
         pe, text_sec, region, region_start,
         "48 8D 4B 60 C7 43 0C 07 00 00 00 E8 ?? ?? ?? ?? 8B 53 08 45 33 C0 48 8B C8 4C 8B 08 41 FF 51 18 89 43 2C");
-    out.session_mgr_update_va = resolve_pdata_fn_by_pattern(
-        pe, text_sec, region, region_start,
-        "48 83 C1 48 41 B8 CE 00 00 00 E8 ?? ?? ?? ?? 48 8D 3D ?? ?? ?? ?? 41 39 76 24");
+    if (const auto update_range = resolve_pdata_range_by_pattern(
+            pe, text_sec, region, region_start,
+            "48 83 C1 48 41 B8 CE 00 00 00 E8 ?? ?? ?? ?? 48 8D 3D ?? ?? ?? ?? 41 39 76 24")) {
+        out.session_mgr_update_va = update_range->first;
+        out.session_mgr_update_end_va = update_range->second;
+    }
 
     // Offline SteamSocketManager bring-up: enables CSSessionManager+0x48+0x20 and constructs
     // *(CSSessionManager->p60 + 0x708) locally without EAC or official matchmaking servers.
@@ -358,12 +376,45 @@ void resolve_session_manager_functions(
         "0F B6 4B 1D E8 ?? ?? ?? ?? 8B 03 F2 0F 10 43 04");
 }
 
+void resolve_session_steam_functions(
+    const PeImageView& pe,
+    const PeSection& text_sec,
+    const std::optional<ResolvedVTable>& session_steam_vt,
+    ResolvedGameFunctions& out) {
+    if (!session_steam_vt.has_value() || session_steam_vt->slots.size() <= 35U) {
+        return;
+    }
+    if (pe.image_base > std::numeric_limits<uintptr_t>::max() - text_sec.virtual_address) {
+        return;
+    }
+    const auto text_bytes = pe.section_bytes(text_sec);
+    const uintptr_t text_base_va = pe.image_base + text_sec.virtual_address;
+    const uintptr_t fail_va = session_steam_vt->slots[35];
+    if (text_bytes.size() < 16U ||
+        fail_va < text_base_va ||
+        fail_va - text_base_va > text_bytes.size() - 16U) {
+        return;
+    }
+
+    const std::size_t fail_rel = static_cast<std::size_t>(fail_va - text_base_va);
+    constexpr std::array<uint8_t, 16> fail_prologue = {
+        0x48, 0x8B, 0x41, 0x18,  // mov rax, qword ptr [rcx+18h]
+        0x48, 0x8B, 0x00,        // mov rax, qword ptr [rax]
+        0x4C, 0x8B, 0x40, 0x10,  // mov r8, qword ptr [rax+10h]
+        0x49, 0x83, 0x78, 0x28, 0x00,  // cmp qword ptr [r8+28h], 0
+    };
+    if (std::equal(fail_prologue.begin(), fail_prologue.end(), text_bytes.begin() + static_cast<std::ptrdiff_t>(fail_rel))) {
+        out.session_steam_fail_request_va = fail_va;
+    }
+}
+
 }  // namespace
 
 ResolvedGameFunctions resolve_game_functions(
     const PeImageView& pe,
     const std::optional<ResolvedVTable>& steam_connection_manager_vt,
-    const std::optional<ResolvedVTable>& session_manager_vt) {
+    const std::optional<ResolvedVTable>& session_manager_vt,
+    const std::optional<ResolvedVTable>& session_steam_vt) {
     ResolvedGameFunctions out{};
     const auto* text_sec = pe.find_section(".text");
     if (text_sec == nullptr) {
@@ -373,6 +424,7 @@ ResolvedGameFunctions resolve_game_functions(
     resolve_steam_relay_functions(pe, *text_sec, steam_connection_manager_vt, out);
     resolve_event_flag_functions(pe, *text_sec, out);
     resolve_session_manager_functions(pe, *text_sec, session_manager_vt, out);
+    resolve_session_steam_functions(pe, *text_sec, session_steam_vt, out);
     return out;
 }
 

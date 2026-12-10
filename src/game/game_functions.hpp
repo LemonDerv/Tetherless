@@ -24,9 +24,13 @@ struct ResolvedGameFunctions {
     // CS::CSSessionManagerImp global singleton & session lifecycle functions
     uintptr_t session_mgr_global_va{0};
     uintptr_t session_mgr_update_va{0};
+    uintptr_t session_mgr_update_end_va{0};
     uintptr_t session_mgr_create_va{0};
     uintptr_t session_mgr_join_va{0};
     uintptr_t session_mgr_leave_va{0};
+
+    // DLNR3D::SessionSteam async error diagnostic hook
+    uintptr_t session_steam_fail_request_va{0};
 
     // Offline SteamSocketManager bring-up & Guest OnBeJoin setup (EAC-free local P2P)
     uintptr_t session_sockets_set_enabled_va{0};
@@ -60,6 +64,7 @@ struct ResolvedGameFunctions {
 [[nodiscard]] ResolvedGameFunctions resolve_game_functions(
     const PeImageView& pe,
     const std::optional<ResolvedVTable>& steam_connection_manager_vt,
-    const std::optional<ResolvedVTable>& session_manager_vt);
+    const std::optional<ResolvedVTable>& session_manager_vt,
+    const std::optional<ResolvedVTable>& session_steam_vt = std::nullopt);
 
 }  // namespace tetherless::game

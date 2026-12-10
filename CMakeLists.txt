@@ -35,6 +35,7 @@ add_library(tetherless_core STATIC
   src/features/event_flag_memory.cpp
   src/features/save_isolation.cpp
   src/features/session_coordinator.cpp
+  src/features/world_session_guard.cpp
   src/game/scanner.cpp
   src/game/rtti_resolver.cpp
   src/game/singleton_resolver.cpp
