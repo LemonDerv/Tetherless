@@ -98,10 +98,24 @@ private:
     void sync_captured_singletons();
     void flush_outbound_flag_deltas();
     void poll_session_hotkeys();
+    struct WorldDiagEvent {
+        enum class Kind : uint8_t {
+            auto_leave_suppressed = 0,
+            engine_leave_allowed = 1,
+            session_steam_fail = 2,
+        };
+        Kind kind{Kind::session_steam_fail};
+        uint64_t code_or_rva{0};
+        uint64_t er_lobby_id{0};
+        uint32_t field_a{0};
+        uint32_t field_b{0};
+        uint32_t field_c{0};
+    };
+
     void capture_flag_snapshot_on_main_thread();
     void observe_world_session_on_main_thread(const void* session_mgr) noexcept;
     void record_world_diag_event(
-        uint8_t kind,
+        WorldDiagEvent::Kind kind,
         uint64_t code_or_rva,
         uint64_t er_lobby_id,
         uint32_t field_a,
@@ -142,22 +156,9 @@ private:
         uint64_t generation{0};
     };
 
-    struct WorldDiagEvent {
-        enum class Kind : uint8_t {
-            auto_leave_suppressed = 0,
-            engine_leave_allowed = 1,
-            session_steam_fail = 2,
-        };
-        Kind kind{Kind::session_steam_fail};
-        uint64_t code_or_rva{0};
-        uint64_t er_lobby_id{0};
-        uint32_t field_a{0};
-        uint32_t field_b{0};
-        uint32_t field_c{0};
-    };
-
     std::string coop_password_{};
     uintptr_t module_base_{0};
+    uintptr_t module_end_{0};
     std::atomic<bool> initialized_{false};
     std::atomic<bool> pending_world_join_{false};
     std::atomic<uint64_t> world_session_generation_{0};

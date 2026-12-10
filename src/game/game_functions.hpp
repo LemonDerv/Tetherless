@@ -61,6 +61,8 @@ struct ResolvedGameFunctions {
     }
 };
 
+// Precondition: if session_steam_vt is provided, resolve it with max_slots >= 36
+// so slot 35 (DLNR3D::SessionSteam::FailRequest) is included.
 [[nodiscard]] ResolvedGameFunctions resolve_game_functions(
     const PeImageView& pe,
     const std::optional<ResolvedVTable>& steam_connection_manager_vt,
